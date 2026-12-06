@@ -141,8 +141,8 @@ std::string find_ffmpeg_binary() {
     const char* paths[] = {
         "ffmpeg",                          // In PATH
         "/usr/bin/ffmpeg",                 // Linux
-        "@TERMUX__PREFIX@/bin/ffmpeg",     // Termux
-        "@TERMUX__HOME@/bin/ffmpeg",       // Termux home dir
+        "@TERMUX_PREFIX@/bin/ffmpeg",      // Termux
+        "@TERMUX_HOME@/bin/ffmpeg",        // Termux home dir
         "/usr/local/bin/ffmpeg",           // Homebrew/custom install
     };
 
