@@ -7,8 +7,10 @@ use crate::common::util::combine_url;
 use crate::error::{M3u8dlError, Result};
 use crate::parser::extractor::{ExtractorOptions, StreamExtractor};
 use async_trait::async_trait;
+use base64::Engine;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::QName;
 use std::collections::HashMap;
 
 pub struct MssExtractor {
@@ -71,11 +73,11 @@ struct QualityLevel {
     _index: usize,
     bitrate: Option<u64>,
     four_cc: Option<String>,
-    _codec_private_data: Option<String>,
+    codec_private_data: Option<String>,
     max_width: Option<u32>,
     max_height: Option<u32>,
     channels: Option<String>,
-    _sampling_rate: Option<u32>,
+    sampling_rate: Option<u32>,
     custom_attributes: HashMap<String, String>,
 }
 
@@ -115,7 +117,7 @@ pub fn parse_ism(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
-                let name = local_name(e.name().as_ref());
+                let name = local_name(e.name());
                 match name.as_str() {
                     "SmoothStreamingMedia" => {
                         is_live = attr_str(e, "IsLive")
@@ -135,8 +137,7 @@ pub fn parse_ism(
                             .to_ascii_lowercase();
                     }
                     "StreamIndex" => {
-                        let si = parse_stream_index_attrs(e);
-                        current_stream = Some(si);
+                        current_stream = Some(parse_stream_index_attrs(e));
                     }
                     "QualityLevel" => {
                         let idx = current_stream
@@ -164,7 +165,7 @@ pub fn parse_ism(
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                let name = local_name(e.name().as_ref());
+                let name = local_name(e.name());
                 match name.as_str() {
                     "QualityLevel" => {
                         if let Some(si) = current_stream.as_mut() {
@@ -191,7 +192,6 @@ pub fn parse_ism(
                 }
             }
             Ok(Event::Text(ref e)) => {
-                // PlayReady SystemID `{9a04f079-9840-4286-ab92-e65be0885f95}` embeds UTF-16LE XML containing `<KID>`.
                 if in_protection_header
                     && protection_system_id.contains("9a04f079-9840-4286-ab92-e65be0885f95")
                 {
@@ -203,7 +203,7 @@ pub fn parse_ism(
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = local_name(e.name().as_ref());
+                let name = local_name(e.name());
                 match name.as_str() {
                     "ProtectionHeader" => {
                         in_protection_header = false;
@@ -232,11 +232,12 @@ pub fn parse_ism(
     }
 
     let mut specs = Vec::new();
-    for si in stream_indices {
+    for (stream_idx, si) in stream_indices.into_iter().enumerate() {
         let media_type = map_stream_type(&si.stream_type);
         let time_scale = si.time_scale.unwrap_or(root_time_scale).max(1);
+        // Smooth Streaming track IDs start at 1 (1 = video, 2 = audio) matching fragment tfhd/trun track_IDs.
+        let track_id = (stream_idx as u32) + 1;
 
-        // Some text/subtitle StreamIndex blocks omit QualityLevel; synthesize a default one.
         let levels = if si.quality_levels.is_empty() {
             vec![QualityLevel::default()]
         } else {
@@ -254,7 +255,6 @@ pub fn parse_ism(
                 if let Some(t) = chunk.start_time {
                     current_time = t;
                 }
-                // In Smooth Streaming `<c r="...">`, `r` is the total count (unlike DASH `r` which is extra repeats).
                 let repeat_count = if chunk.repeat > 0 {
                     chunk.repeat as u64
                 } else {
@@ -288,12 +288,34 @@ pub fn parse_ism(
                 total_duration_ticks as f64 / root_time_scale.max(1) as f64
             };
 
+            // Synthesize ftyp+moov+mvex/trex so concatenated moof+mdat fragments form a valid fMP4.
+            let media_init = build_mss_init_segment(
+                media_type,
+                track_id,
+                time_scale as u32,
+                total_duration_ticks,
+                ql,
+            )
+            .map(|init_bytes| {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&init_bytes);
+                MediaSegment {
+                    index: 0,
+                    duration: 0.0,
+                    url: format!("data:application/octet-stream;base64,{encoded}"),
+                    title: None,
+                    byte_range: None,
+                    encrypt_info: EncryptInfo::default(),
+                    is_discontinuity: false,
+                    downloaded_bytes: None,
+                }
+            });
+
             let playlist = Playlist {
                 url: manifest_url.to_string(),
                 is_live,
                 refresh_interval: 2.0,
                 total_duration,
-                media_init: None,
+                media_init,
                 media_parts: if segments.is_empty() {
                     Vec::new()
                 } else {
@@ -339,6 +361,299 @@ pub fn parse_ism(
     Ok(specs)
 }
 
+fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let size = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(box_type);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(box_type: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut full = Vec::with_capacity(4 + payload.len());
+    full.push(version);
+    full.extend_from_slice(&flags.to_be_bytes()[1..4]);
+    full.extend_from_slice(payload);
+    mp4_box(box_type, &full)
+}
+
+fn identity_matrix() -> [u8; 36] {
+    let mut m = [0u8; 36];
+    m[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    m[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    m[32..36].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    m
+}
+
+/// Synthesizes an ISO-BMFF `ftyp` + `moov` + `mvex`/`trex` header for Smooth Streaming fragments.
+fn build_mss_init_segment(
+    media_type: Option<MediaType>,
+    track_id: u32,
+    timescale: u32,
+    duration: u64,
+    ql: &QualityLevel,
+) -> Option<Vec<u8>> {
+    let sample_entry = match media_type {
+        Some(MediaType::Video) => build_avc1_sample_entry(ql)?,
+        Some(MediaType::Audio) => build_mp4a_sample_entry(ql)?,
+        _ => return None,
+    };
+
+    let mut ftyp_payload = Vec::new();
+    ftyp_payload.extend_from_slice(b"isml");
+    ftyp_payload.extend_from_slice(&1u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(b"piffiso2");
+    let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+
+    let mut mvhd_payload = Vec::new();
+    mvhd_payload.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+    mvhd_payload.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+    mvhd_payload.extend_from_slice(&timescale.to_be_bytes());
+    mvhd_payload.extend_from_slice(&(duration as u32).to_be_bytes());
+    mvhd_payload.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
+    mvhd_payload.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+    mvhd_payload.extend_from_slice(&[0u8; 10]); // reserved
+    mvhd_payload.extend_from_slice(&identity_matrix());
+    mvhd_payload.extend_from_slice(&[0u8; 24]); // pre_defined
+    mvhd_payload.extend_from_slice(&(track_id + 1).to_be_bytes()); // next_track_ID
+    let mvhd = mp4_full_box(b"mvhd", 0, 0, &mvhd_payload);
+
+    let width = ql.max_width.unwrap_or(0) as u16;
+    let height = ql.max_height.unwrap_or(0) as u16;
+    let is_audio = media_type == Some(MediaType::Audio);
+
+    let mut tkhd_payload = Vec::new();
+    tkhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_payload.extend_from_slice(&track_id.to_be_bytes());
+    tkhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_payload.extend_from_slice(&(duration as u32).to_be_bytes());
+    tkhd_payload.extend_from_slice(&[0u8; 8]);
+    tkhd_payload.extend_from_slice(&0u16.to_be_bytes()); // layer
+    tkhd_payload.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+    tkhd_payload.extend_from_slice(&(if is_audio { 0x0100u16 } else { 0u16 }).to_be_bytes());
+    tkhd_payload.extend_from_slice(&0u16.to_be_bytes());
+    tkhd_payload.extend_from_slice(&identity_matrix());
+    tkhd_payload.extend_from_slice(&((width as u32) << 16).to_be_bytes());
+    tkhd_payload.extend_from_slice(&((height as u32) << 16).to_be_bytes());
+    // flags = 0x000007 (track_enabled | track_in_movie | track_in_preview)
+    let tkhd = mp4_full_box(b"tkhd", 0, 0x000007, &tkhd_payload);
+
+    let mut mdhd_payload = Vec::new();
+    mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_payload.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_payload.extend_from_slice(&timescale.to_be_bytes());
+    mdhd_payload.extend_from_slice(&(duration as u32).to_be_bytes());
+    mdhd_payload.extend_from_slice(&0x55C4u16.to_be_bytes()); // "und"
+    mdhd_payload.extend_from_slice(&0u16.to_be_bytes());
+    let mdhd = mp4_full_box(b"mdhd", 0, 0, &mdhd_payload);
+
+    let (handler_type, handler_name) = if is_audio {
+        (b"soun", b"SoundHandler ".as_slice())
+    } else {
+        (b"vide", b"VideoHandler ".as_slice())
+    };
+    let mut hdlr_payload = Vec::new();
+    hdlr_payload.extend_from_slice(&0u32.to_be_bytes());
+    hdlr_payload.extend_from_slice(handler_type);
+    hdlr_payload.extend_from_slice(&[0u8; 12]);
+    hdlr_payload.extend_from_slice(handler_name);
+    let hdlr = mp4_full_box(b"hdlr", 0, 0, &hdlr_payload);
+
+    let media_header = if is_audio {
+        mp4_full_box(b"smhd", 0, 0, &[0u8; 4])
+    } else {
+        mp4_full_box(b"vmhd", 0, 1, &[0u8; 8])
+    };
+
+    let url_box = mp4_full_box(b"url ", 0, 1, &[]);
+    let mut dref_payload = Vec::new();
+    dref_payload.extend_from_slice(&1u32.to_be_bytes());
+    dref_payload.extend_from_slice(&url_box);
+    let dref = mp4_full_box(b"dref", 0, 0, &dref_payload);
+    let dinf = mp4_box(b"dinf", &dref);
+
+    let mut stsd_payload = Vec::new();
+    stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+    stsd_payload.extend_from_slice(&sample_entry);
+    let stsd = mp4_full_box(b"stsd", 0, 0, &stsd_payload);
+
+    let stts = mp4_full_box(b"stts", 0, 0, &0u32.to_be_bytes());
+    let stsc = mp4_full_box(b"stsc", 0, 0, &0u32.to_be_bytes());
+    let stsz = mp4_full_box(b"stsz", 0, 0, &[0u8; 8]);
+    let stco = mp4_full_box(b"stco", 0, 0, &0u32.to_be_bytes());
+
+    let mut stbl_payload = Vec::new();
+    stbl_payload.extend_from_slice(&stsd);
+    stbl_payload.extend_from_slice(&stts);
+    stbl_payload.extend_from_slice(&stsc);
+    stbl_payload.extend_from_slice(&stsz);
+    stbl_payload.extend_from_slice(&stco);
+    let stbl = mp4_box(b"stbl", &stbl_payload);
+
+    let mut minf_payload = Vec::new();
+    minf_payload.extend_from_slice(&media_header);
+    minf_payload.extend_from_slice(&dinf);
+    minf_payload.extend_from_slice(&stbl);
+    let minf = mp4_box(b"minf", &minf_payload);
+
+    let mut mdia_payload = Vec::new();
+    mdia_payload.extend_from_slice(&mdhd);
+    mdia_payload.extend_from_slice(&hdlr);
+    mdia_payload.extend_from_slice(&minf);
+    let mdia = mp4_box(b"mdia", &mdia_payload);
+
+    let mut trak_payload = Vec::new();
+    trak_payload.extend_from_slice(&tkhd);
+    trak_payload.extend_from_slice(&mdia);
+    let trak = mp4_box(b"trak", &trak_payload);
+
+    let mut trex_payload = Vec::new();
+    trex_payload.extend_from_slice(&track_id.to_be_bytes());
+    trex_payload.extend_from_slice(&1u32.to_be_bytes()); // default_sample_description_index
+    trex_payload.extend_from_slice(&0u32.to_be_bytes()); // default_sample_duration
+    trex_payload.extend_from_slice(&0u32.to_be_bytes()); // default_sample_size
+    trex_payload.extend_from_slice(&0u32.to_be_bytes()); // default_sample_flags
+    let trex = mp4_full_box(b"trex", 0, 0, &trex_payload);
+    let mvex = mp4_box(b"mvex", &trex);
+
+    let mut moov_payload = Vec::new();
+    moov_payload.extend_from_slice(&mvhd);
+    moov_payload.extend_from_slice(&trak);
+    moov_payload.extend_from_slice(&mvex);
+    let moov = mp4_box(b"moov", &moov_payload);
+
+    let mut init = Vec::with_capacity(ftyp.len() + moov.len());
+    init.extend_from_slice(&ftyp);
+    init.extend_from_slice(&moov);
+    Some(init)
+}
+
+fn build_avc1_sample_entry(ql: &QualityLevel) -> Option<Vec<u8>> {
+    let private_hex = ql.codec_private_data.as_deref()?;
+    let raw = hex::decode(private_hex.trim()).ok()?;
+    let (sps, pps) = split_annexb_sps_pps(&raw)?;
+
+    let mut avcc_payload = Vec::new();
+    avcc_payload.push(1); // configurationVersion
+    avcc_payload.push(*sps.get(1).unwrap_or(&0x64)); // AVCProfileIndication
+    avcc_payload.push(*sps.get(2).unwrap_or(&0x00)); // profile_compatibility
+    avcc_payload.push(*sps.get(3).unwrap_or(&0x1F)); // AVCLevelIndication
+    avcc_payload.push(0xFF); // 4-byte NALU lengthSizeMinusOne (3 | 0xFC)
+    avcc_payload.push(0xE1); // numOfSequenceParameterSets = 1 (1 | 0xE0)
+    avcc_payload.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc_payload.extend_from_slice(&sps);
+    avcc_payload.push(1); // numOfPictureParameterSets = 1
+    avcc_payload.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc_payload.extend_from_slice(&pps);
+    let avcc = mp4_box(b"avcC", &avcc_payload);
+
+    let width = ql.max_width.unwrap_or(1280) as u16;
+    let height = ql.max_height.unwrap_or(720) as u16;
+
+    let mut avc1_payload = Vec::new();
+    avc1_payload.extend_from_slice(&[0u8; 6]); // reserved
+    avc1_payload.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    avc1_payload.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
+    avc1_payload.extend_from_slice(&width.to_be_bytes());
+    avc1_payload.extend_from_slice(&height.to_be_bytes());
+    avc1_payload.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horizresolution 72 dpi
+    avc1_payload.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vertresolution 72 dpi
+    avc1_payload.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    avc1_payload.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+    avc1_payload.extend_from_slice(&[0u8; 32]); // compressorname
+    avc1_payload.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
+    avc1_payload.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined = -1
+    avc1_payload.extend_from_slice(&avcc);
+
+    Some(mp4_box(b"avc1", &avc1_payload))
+}
+
+fn split_annexb_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut nalus = Vec::new();
+    let mut i = 0;
+    let mut start = None;
+
+    while i + 3 < data.len() {
+        let sc_len = if data[i..].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else if data[i..].starts_with(&[0, 0, 1]) {
+            3
+        } else {
+            0
+        };
+
+        if sc_len > 0 {
+            if let Some(s) = start {
+                if s < i {
+                    nalus.push(data[s..i].to_vec());
+                }
+            }
+            i += sc_len;
+            start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(s) = start {
+        if s < data.len() {
+            nalus.push(data[s..].to_vec());
+        }
+    }
+
+    let sps = nalus.iter().find(|n| (n[0] & 0x1F) == 7)?.clone();
+    let pps = nalus.iter().find(|n| (n[0] & 0x1F) == 8)?.clone();
+    Some((sps, pps))
+}
+
+fn build_mp4a_sample_entry(ql: &QualityLevel) -> Option<Vec<u8>> {
+    let asc_hex = ql.codec_private_data.as_deref().unwrap_or("1210");
+    let asc = hex::decode(asc_hex.trim()).ok()?;
+    let bitrate = ql.bitrate.unwrap_or(128_000) as u32;
+
+    // Build ES_Descriptor (tag 0x03) -> DecoderConfigDescriptor (0x04) -> DecoderSpecificInfo (0x05).
+    let mut dec_spec = vec![0x05, asc.len() as u8];
+    dec_spec.extend_from_slice(&asc);
+
+    let mut dec_cfg = vec![0x04, (13 + dec_spec.len()) as u8];
+    dec_cfg.push(0x40); // Audio ISO/IEC 14496-3 (AAC)
+    dec_cfg.push(0x15); // streamType = AudioStream (5 << 2 | 1)
+    dec_cfg.extend_from_slice(&[0x00, 0x00, 0x00]); // bufferSizeDB
+    dec_cfg.extend_from_slice(&bitrate.to_be_bytes()); // maxBitrate
+    dec_cfg.extend_from_slice(&bitrate.to_be_bytes()); // avgBitrate
+    dec_cfg.extend_from_slice(&dec_spec);
+
+    let sl_cfg = [0x06, 0x01, 0x02];
+    let mut es_desc = vec![0x03, (3 + dec_cfg.len() + sl_cfg.len()) as u8];
+    es_desc.extend_from_slice(&1u16.to_be_bytes()); // ES_ID
+    es_desc.push(0x00); // streamDependenceFlag = 0
+    es_desc.extend_from_slice(&dec_cfg);
+    es_desc.extend_from_slice(&sl_cfg);
+
+    let esds = mp4_full_box(b"esds", 0, 0, &es_desc);
+
+    let channels = ql
+        .channels
+        .as_deref()
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(2);
+    let sample_rate = ql.sampling_rate.unwrap_or(44_100);
+
+    let mut mp4a_payload = Vec::new();
+    mp4a_payload.extend_from_slice(&[0u8; 6]); // reserved
+    mp4a_payload.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    mp4a_payload.extend_from_slice(&[0u8; 8]); // reserved
+    mp4a_payload.extend_from_slice(&channels.to_be_bytes());
+    mp4a_payload.extend_from_slice(&16u16.to_be_bytes()); // samplesize = 16
+    mp4a_payload.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+    mp4a_payload.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    mp4a_payload.extend_from_slice(&(sample_rate << 16).to_be_bytes());
+    mp4a_payload.extend_from_slice(&esds);
+
+    Some(mp4_box(b"mp4a", &mp4a_payload))
+}
+
 fn parse_stream_index_attrs(e: &BytesStart<'_>) -> StreamIndex {
     StreamIndex {
         stream_type: attr_str(e, "Type").unwrap_or_default(),
@@ -359,11 +674,11 @@ fn parse_quality_level_attrs(e: &BytesStart<'_>, fallback_index: usize) -> Quali
             .unwrap_or(fallback_index),
         bitrate: attr_u64(e, "Bitrate"),
         four_cc: attr_str(e, "FourCC"),
-        _codec_private_data: attr_str(e, "CodecPrivateData"),
+        codec_private_data: attr_str(e, "CodecPrivateData"),
         max_width: attr_u64(e, "MaxWidth").map(|v| v as u32),
         max_height: attr_u64(e, "MaxHeight").map(|v| v as u32),
         channels: attr_str(e, "Channels"),
-        _sampling_rate: attr_u64(e, "SamplingRate").map(|v| v as u32),
+        sampling_rate: attr_u64(e, "SamplingRate").map(|v| v as u32),
         custom_attributes: HashMap::new(),
     }
 }
@@ -407,9 +722,7 @@ fn build_encrypt_info(default_kid: Option<&str>, options: &ExtractorOptions) -> 
     }
 }
 
-/// Decodes PlayReady header bytes and extracts the 16-byte GUID KID in standard big-endian hex.
 fn extract_playready_kid(b64_payload: &str) -> Option<String> {
-    use base64::Engine;
     let raw = base64::engine::general_purpose::STANDARD
         .decode(b64_payload)
         .ok()?;
@@ -462,8 +775,8 @@ fn map_stream_type(stream_type: &str) -> Option<MediaType> {
     }
 }
 
-fn local_name(raw: &[u8]) -> String {
-    let s = std::str::from_utf8(raw).unwrap_or("");
+fn local_name(name: QName<'_>) -> String {
+    let s = std::str::from_utf8(name.as_ref()).unwrap_or("");
     s.rsplit(':').next().unwrap_or(s).to_string()
 }
 

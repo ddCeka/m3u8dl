@@ -5,6 +5,7 @@ use crate::common::util::sanitize_file_name;
 use crate::downloader::progress::{DownloadProgress, TrackProgress};
 use crate::error::{M3u8dlError, Result};
 use crate::parser::extractor::StreamExtractor;
+use base64::Engine;
 use futures::stream::{self, StreamExt};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -113,7 +114,6 @@ impl DownloadManager {
         }
     }
 
-    /// Downloads all selected tracks either concurrently or sequentially and returns merged track paths.
     pub async fn download_tracks(
         &self,
         extractor: &dyn StreamExtractor,
@@ -128,8 +128,6 @@ impl DownloadManager {
         }
 
         let mut outputs = Vec::with_capacity(specs.len());
-        // Keep sequential outer loop so mutable extractor refreshes remain conflict-free;
-        // inner segments still execute concurrently across `self.semaphore`.
         for (idx, spec) in specs.iter_mut().enumerate() {
             let out = self.download_single_track(extractor, spec, idx).await?;
             outputs.push(out);
@@ -234,7 +232,6 @@ impl DownloadManager {
                     }
                     let _permit = sem.acquire().await.map_err(|_| M3u8dlError::Cancelled)?;
 
-                    // Skip re-downloading segments that already exist on disk for fast resume.
                     if let Ok(meta) = fs::metadata(&seg_path).await
                         && meta.len() > 0
                     {
@@ -347,7 +344,18 @@ impl DownloadManager {
     }
 
     async fn fetch_and_decrypt(&self, seg: &MediaSegment) -> Result<Vec<u8>> {
-        let raw = self.http.get_bytes(&seg.url, seg.byte_range).await?;
+        // Synthesized initialization headers (such as Smooth Streaming moov boxes) use inline data URIs.
+        let raw = if let Some(rest) = seg.url.strip_prefix("data:") {
+            let (_, payload) = rest
+                .split_once(',')
+                .ok_or_else(|| M3u8dlError::Parse("Malformed data: URI in segment".into()))?;
+            base64::engine::general_purpose::STANDARD
+                .decode(payload.trim())
+                .map_err(|e| M3u8dlError::Parse(format!("Invalid base64 data URI: {e}")))?
+        } else {
+            self.http.get_bytes(&seg.url, seg.byte_range).await?
+        };
+
         if let Some(limiter) = &self.limiter {
             limiter.acquire(raw.len()).await;
         }
