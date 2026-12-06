@@ -1,18 +1,20 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, ValueEnum};
+use console::Term;
 use m3u8dl::common::crypto::parse_hex_bytes;
 use m3u8dl::common::entity::{EncryptMethod, MediaType, StreamSpec};
 use m3u8dl::common::http::{HttpClient, HttpConfig};
-use m3u8dl::common::util::{format_bytes, format_duration, infer_save_name, sanitize_file_name};
+use m3u8dl::common::util::{
+    format_bytes, format_duration, infer_save_name, parse_iso8601_duration, sanitize_file_name,
+};
 use m3u8dl::downloader::manager::{DownloadConfig, DownloadManager};
 use m3u8dl::muxer::decryptor::{DecryptEngine, DecryptOptions, decrypt_track};
-use m3u8dl::muxer::ffmpeg::{MuxFormat, MuxOptions, mux_tracks, probe_media_info};
+use m3u8dl::muxer::ffmpeg::{MuxFormat, MuxOptions, mux_tracks};
 use m3u8dl::parser::extractor::{ExtractorOptions, StreamDispatcher};
 use regex::Regex;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use tokio::fs;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -24,8 +26,8 @@ enum CliDecryptEngine {
 }
 
 impl From<CliDecryptEngine> for DecryptEngine {
-    fn from(val: CliDecryptEngine) -> Self {
-        match val {
+    fn from(value: CliDecryptEngine) -> Self {
+        match value {
             CliDecryptEngine::Mp4decrypt => DecryptEngine::Mp4Decrypt,
             CliDecryptEngine::ShakaPackager => DecryptEngine::ShakaPackager,
             CliDecryptEngine::Ffmpeg => DecryptEngine::Ffmpeg,
@@ -41,8 +43,8 @@ enum CliMuxFormat {
 }
 
 impl From<CliMuxFormat> for MuxFormat {
-    fn from(val: CliMuxFormat) -> Self {
-        match val {
+    fn from(value: CliMuxFormat) -> Self {
+        match value {
             CliMuxFormat::Mp4 => MuxFormat::Mp4,
             CliMuxFormat::Mkv => MuxFormat::Mkv,
             CliMuxFormat::Ts => MuxFormat::Ts,
@@ -61,10 +63,10 @@ struct Cli {
     input: String,
 
     /// Set output directory
-    #[arg(long)]
-    save_dir: Option<PathBuf>,
+    #[arg(long, default_value = ".")]
+    save_dir: PathBuf,
 
-    /// Set output file name
+    /// Set output file name (without extension)
     #[arg(long)]
     save_name: Option<String>,
 
@@ -72,7 +74,7 @@ struct Cli {
     #[arg(long)]
     tmp_dir: Option<PathBuf>,
 
-    /// Override base URL for relative manifest segments
+    /// Override base URL for relative manifest paths
     #[arg(long)]
     base_url: Option<String>,
 
@@ -80,7 +82,7 @@ struct Cli {
     #[arg(long, default_value_t = 16)]
     thread_count: usize,
 
-    /// Retry count per segment or manifest request
+    /// HTTP request retry count per segment
     #[arg(long, default_value_t = 3)]
     download_retry_count: u32,
 
@@ -96,31 +98,51 @@ struct Cli {
     #[arg(short = 'H', long = "header")]
     headers: Vec<String>,
 
-    /// Custom proxy URL (e.g. `http://127.0.0.1:8888`)
+    /// Custom proxy URL (e.g. `http://127.0.0.1:7890` or `socks5://127.0.0.1:1080`)
     #[arg(long)]
     custom_proxy: Option<String>,
 
-    /// Disable system proxy usage
+    /// Disable system proxy auto-detection
     #[arg(long, default_value_t = false)]
     no_system_proxy: bool,
+
+    /// Automatically select best video, audio, and subtitle tracks
+    #[arg(long, default_value_t = false)]
+    auto_select: bool,
+
+    /// Video track filter (`best`, `worst`, `all`, or regex matching resolution/codecs)
+    #[arg(short = 'v', long)]
+    select_video: Option<String>,
+
+    /// Audio track filter (`best`, `worst`, `all`, or regex matching language/name/codecs)
+    #[arg(short = 'a', long)]
+    select_audio: Option<String>,
+
+    /// Subtitle track filter (`best`, `worst`, `all`, or regex matching language/name)
+    #[arg(short = 's', long)]
+    select_subtitle: Option<String>,
+
+    /// Drop/exclude subtitle tracks
+    #[arg(long, default_value_t = false)]
+    drop_subtitle: bool,
+
+    /// Filter out HLS segments matching ad URL keywords
+    #[arg(long)]
+    ad_keyword: Vec<String>,
 
     /// Decryption keys in `KID:KEY` or `KEY` hex format
     #[arg(long)]
     key: Vec<String>,
 
-    /// Read decryption keys line-by-line from a text file
-    #[arg(long)]
-    key_text_file: Option<PathBuf>,
-
-    /// Override HLS decryption method (`AES-128`, `AES-128-ECB`, `CENC`, `NONE`)
+    /// Override HLS encryption method (`AES-128`, `AES-128-ECB`, `NONE`)
     #[arg(long)]
     custom_hls_method: Option<String>,
 
-    /// Override HLS decryption key (hex string or path to 16-byte key file)
+    /// Override HLS decryption key in hex
     #[arg(long)]
     custom_hls_key: Option<String>,
 
-    /// Override HLS initialization vector in hex
+    /// Override HLS decryption IV in hex
     #[arg(long)]
     custom_hls_iv: Option<String>,
 
@@ -128,61 +150,33 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = CliDecryptEngine::Mp4decrypt)]
     decryption_engine: CliDecryptEngine,
 
-    /// Path to `mp4decrypt` or `shaka-packager` binary
+    /// Custom path to decryption binary
     #[arg(long)]
     decryption_binary_path: Option<PathBuf>,
 
-    /// Path to `ffmpeg` binary
+    /// Custom path to ffmpeg binary
     #[arg(long)]
     ffmpeg_binary_path: Option<PathBuf>,
 
-    /// Select video streams by regex or `best`/`worst`/`all`
-    #[arg(short = 'v', long)]
-    select_video: Option<String>,
-
-    /// Select audio streams by regex or `best`/`worst`/`all`
-    #[arg(short = 'a', long)]
-    select_audio: Option<String>,
-
-    /// Select subtitle streams by regex or `best`/`worst`/`all`
-    #[arg(short = 's', long)]
-    select_subtitle: Option<String>,
-
-    /// Automatically pick best video, best audio, and all subtitles without prompting
-    #[arg(long, default_value_t = false)]
-    auto_select: bool,
-
-    /// Filter out HLS segments matching ad URL regex keywords
-    #[arg(long)]
-    ad_keyword: Vec<String>,
-
-    /// Mux downloaded tracks after completion
-    #[arg(short = 'M', long, default_value_t = false)]
-    mux_after_done: bool,
-
-    /// Output container format when muxing
-    #[arg(long, value_enum, default_value_t = CliMuxFormat::Mp4)]
-    mux_format: CliMuxFormat,
-
-    /// Skip binary merge and keep raw segment files
+    /// Skip muxing and keep individual downloaded track files
     #[arg(long, default_value_t = false)]
     skip_merge: bool,
 
-    /// Continue merging even if some segments fail to download
+    /// Skip segment download errors instead of aborting
     #[arg(long, default_value_t = false)]
     skip_merge_error: bool,
 
-    /// Keep temporary track files after muxing
-    #[arg(long, default_value_t = false)]
+    /// Delete temporary segment files after muxing
+    #[arg(long, default_value_t = true)]
     del_after_done: bool,
 
-    /// Maximum live recording duration in `HH:MM:SS` or seconds
+    /// Output container format (`mp4`, `mkv`, `ts`)
+    #[arg(short = 'M', long, value_enum, default_value_t = CliMuxFormat::Mp4)]
+    mux_format: CliMuxFormat,
+
+    /// Live recording duration limit (e.g. `01:30:00` or `PT1H30M` or seconds)
     #[arg(long)]
     live_record_limit: Option<String>,
-
-    /// Download selected tracks sequentially instead of concurrently
-    #[arg(long, default_value_t = false)]
-    no_concurrent_download: bool,
 }
 
 #[tokio::main]
@@ -191,16 +185,18 @@ async fn main() -> Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .without_time()
+        .with_target(false)
         .init();
 
-    let raw_args = expand_config_args(std::env::args().collect()).await?;
-    let cli = Cli::parse_from(raw_args);
+    let expanded_args = expand_config_and_arg_files(std::env::args().collect())?;
+    let cli = Cli::parse_from(expanded_args);
 
     let cancel = CancellationToken::new();
     let cancel_signal = cancel.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            tracing::warn!("Ctrl+C received, stopping downloads gracefully...");
+            tracing::warn!("Ctrl+C received, stopping downloads...");
             cancel_signal.cancel();
         }
     });
@@ -214,378 +210,339 @@ async fn main() -> Result<()> {
         retry_count: cli.download_retry_count,
     })?;
 
-    let mut keys = cli.key.clone();
-    if let Some(key_file) = &cli.key_text_file {
-        let text = fs::read_to_string(key_file)
-            .await
-            .with_context(|| format!("Failed to read key file: {}", key_file.display()))?;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                keys.push(trimmed.to_string());
-            }
-        }
-    }
-
-    let custom_key = resolve_custom_hls_key(cli.custom_hls_key.as_deref()).await?;
-    let custom_iv = cli
-        .custom_hls_iv
-        .as_deref()
-        .map(parse_hex_bytes)
-        .transpose()?;
-
-    let dispatcher = StreamDispatcher::new(
-        http.clone(),
-        ExtractorOptions {
-            base_url_override: cli.base_url.clone(),
-            custom_method: cli.custom_hls_method.clone(),
-            custom_key,
-            custom_iv,
-            ad_keywords: cli.ad_keyword.clone(),
-        },
-    );
+    let extractor_opts = ExtractorOptions {
+        base_url_override: cli.base_url.clone(),
+        custom_method: cli.custom_hls_method.clone(),
+        custom_key: cli
+            .custom_hls_key
+            .as_deref()
+            .map(parse_hex_bytes)
+            .transpose()?,
+        custom_iv: cli
+            .custom_hls_iv
+            .as_deref()
+            .map(parse_hex_bytes)
+            .transpose()?,
+        ad_keywords: cli.ad_keyword.clone(),
+    };
 
     tracing::info!("Extracting manifest: {}", cli.input);
-    let (extractor, _ctx, all_streams) = dispatcher.extract(&cli.input, headers).await?;
-    print_stream_table(&all_streams);
+    let dispatcher = StreamDispatcher::new(http.clone(), extractor_opts);
+    let (extractor, _ctx, mut streams) = dispatcher.extract(&cli.input, headers).await?;
 
-    let mut selected = select_streams(&all_streams, &cli)?;
+    print_stream_table(&streams);
+
+    let mut selected = select_streams(&cli, &mut streams)?;
     if selected.is_empty() {
         tracing::warn!("No streams selected. Exiting.");
         return Ok(());
     }
 
-    let save_dir = cli.save_dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let save_name = cli
-        .save_name
-        .as_deref()
-        .map(sanitize_file_name)
-        .unwrap_or_else(|| infer_save_name(&cli.input));
+    let save_name = sanitize_file_name(
+        cli.save_name
+            .as_deref()
+            .unwrap_or(&infer_save_name(&cli.input)),
+    );
     let tmp_dir = cli
         .tmp_dir
         .clone()
-        .unwrap_or_else(|| save_dir.join(format!("{save_name}_tmp")));
+        .unwrap_or_else(|| cli.save_dir.join(format!(".{save_name}_tmp")));
 
-    fs::create_dir_all(&save_dir).await?;
+    let dl_config = DownloadConfig {
+        tmp_dir: tmp_dir.clone(),
+        save_name: save_name.clone(),
+        thread_count: cli.thread_count,
+        max_speed_bytes_per_sec: cli.max_speed.as_deref().and_then(parse_speed_limit),
+        skip_merge_error: cli.skip_merge_error,
+        live_record_limit_secs: cli
+            .live_record_limit
+            .as_deref()
+            .and_then(parse_record_limit),
+        concurrent_download: true,
+    };
 
-    let dl_manager = DownloadManager::new(
-        http,
-        DownloadConfig {
-            tmp_dir: tmp_dir.clone(),
-            save_name: save_name.clone(),
-            thread_count: cli.thread_count,
-            max_speed_bytes_per_sec: cli.max_speed.as_deref().and_then(parse_speed_limit),
-            skip_merge_error: cli.skip_merge_error,
-            live_record_limit_secs: cli
-                .live_record_limit
-                .as_deref()
-                .and_then(parse_duration_limit),
-            concurrent_download: !cli.no_concurrent_download,
-        },
-        cancel,
-    );
-
-    let mut outputs = dl_manager
+    let manager = DownloadManager::new(http, dl_config, cancel);
+    let mut downloaded = manager
         .download_tracks(extractor.as_ref(), &mut selected)
         .await?;
 
-    if !keys.is_empty() {
+    let needs_cenc_decrypt = selected.iter().any(|s| {
+        s.playlist
+            .as_ref()
+            .and_then(|p| p.media_parts.first())
+            .and_then(|mp| mp.media_segments.first())
+            .is_some_and(|seg| {
+                matches!(
+                    seg.encrypt_info.method,
+                    EncryptMethod::Cenc | EncryptMethod::SampleAes | EncryptMethod::SampleAesCtr
+                )
+            })
+    });
+
+    if needs_cenc_decrypt && !cli.key.is_empty() {
         let decrypt_opts = DecryptOptions {
             engine: cli.decryption_engine.into(),
             binary_path: cli.decryption_binary_path.clone(),
-            keys,
+            keys: cli.key.clone(),
         };
-        for (out, spec) in outputs.iter_mut().zip(selected.iter()) {
-            let needs_external_decrypt = spec
-                .playlist
-                .as_ref()
-                .and_then(|p| p.media_parts.first())
-                .and_then(|part| part.media_segments.first())
-                .is_some_and(|seg| {
-                    matches!(
-                        seg.encrypt_info.method,
-                        EncryptMethod::Cenc
-                            | EncryptMethod::SampleAes
-                            | EncryptMethod::SampleAesCtr
-                    )
-                });
-
-            if needs_external_decrypt {
-                let decrypted_path = out.file_path.with_extension("dec.mp4");
-                tracing::info!("Decrypting track #{}...", out.index);
-                decrypt_track(&out.file_path, &decrypted_path, &decrypt_opts).await?;
-                out.file_path = decrypted_path;
-            }
+        for out in &mut downloaded {
+            let dec_path = out.file_path.with_extension("dec.mp4");
+            tracing::info!("Decrypting track #{}...", out.index);
+            decrypt_track(&out.file_path, &dec_path, &decrypt_opts).await?;
+            tokio::fs::rename(&dec_path, &out.file_path).await?;
         }
     }
 
-    for out in &mut outputs {
-        if let Ok(infos) = probe_media_info(cli.ffmpeg_binary_path.as_deref(), &out.file_path).await
-        {
-            out.mediainfos = infos;
-        }
-    }
+    tokio::fs::create_dir_all(&cli.save_dir).await?;
+    let mux_format: MuxFormat = cli.mux_format.into();
 
-    if cli.mux_after_done && outputs.len() > 1 {
-        let format: MuxFormat = cli.mux_format.into();
-        let final_output = save_dir.join(format!("{save_name}.{}", format.extension()));
-        tracing::info!(
-            "Muxing {} tracks into {}",
-            outputs.len(),
-            final_output.display()
-        );
+    let video_count = selected
+        .iter()
+        .filter(|s| s.media_type == Some(MediaType::Video))
+        .count();
 
-        let has_ts_audio = outputs.iter().any(|o| {
-            o.file_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("aac")
-                })
-        });
-
-        mux_tracks(
-            &outputs,
-            &MuxOptions {
-                ffmpeg_path: cli.ffmpeg_binary_path.clone(),
-                format,
-                output_path: final_output.clone(),
-                use_concat_demuxer: false,
-                keep_temp_files: !cli.del_after_done,
-                apply_aac_bsf: has_ts_audio,
-            },
-        )
-        .await?;
-
-        if cli.del_after_done {
-            let _ = fs::remove_dir_all(&tmp_dir).await;
-        }
-        tracing::info!("Completed: {}", final_output.display());
-    } else {
-        for out in &outputs {
+    if cli.skip_merge || video_count > 1 {
+        // Save each track individually with resolution/index suffixes when multiple video tracks are selected.
+        for (out, spec) in downloaded.iter().zip(selected.iter()) {
             let ext = out
                 .file_path
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("mp4");
-            let suffix = out
-                .lang_code
-                .as_deref()
-                .map(|l| format!(".{l}"))
-                .unwrap_or_default();
-            let dest = if outputs.len() == 1 {
-                save_dir.join(format!("{save_name}.{ext}"))
-            } else {
-                save_dir.join(format!("{save_name}{suffix}.{ext}"))
-            };
-            fs::rename(&out.file_path, &dest)
-                .await
-                .or_else(|_| std::fs::copy(&out.file_path, &dest).map(|_| ()))?;
+            let tag = track_file_suffix(spec, out.index, downloaded.len());
+            let dest = cli.save_dir.join(format!("{save_name}{tag}.{ext}"));
+            tokio::fs::copy(&out.file_path, &dest).await?;
             tracing::info!("Saved: {}", dest.display());
         }
-        if cli.del_after_done {
-            let _ = fs::remove_dir_all(&tmp_dir).await;
-        }
+    } else if downloaded.len() == 1 {
+        let ext = downloaded[0]
+            .file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(mux_format.extension());
+        let dest = cli.save_dir.join(format!("{save_name}.{ext}"));
+        tokio::fs::copy(&downloaded[0].file_path, &dest).await?;
+        tracing::info!("Saved: {}", dest.display());
+    } else {
+        let final_output = cli
+            .save_dir
+            .join(format!("{save_name}.{}", mux_format.extension()));
+        tracing::info!(
+            "Muxing {} tracks -> {}",
+            downloaded.len(),
+            final_output.display()
+        );
+        mux_tracks(
+            &downloaded,
+            &MuxOptions {
+                ffmpeg_path: cli.ffmpeg_binary_path.clone(),
+                format: mux_format,
+                output_path: final_output.clone(),
+                use_concat_demuxer: false,
+                keep_temp_files: !cli.del_after_done,
+                apply_aac_bsf: true,
+            },
+        )
+        .await?;
+        tracing::info!("Done: {}", final_output.display());
+    }
+
+    if cli.del_after_done && tmp_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 
     Ok(())
 }
 
-/// Expands `@file` response files and default `m3u8dl.conf` arguments placed next to the binary.
-async fn expand_config_args(mut args: Vec<String>) -> Result<Vec<String>> {
-    let mut expanded = Vec::with_capacity(args.len());
-    if let Some(bin) = args.first() {
-        expanded.push(bin.clone());
+fn track_file_suffix(spec: &StreamSpec, idx: usize, total: usize) -> String {
+    if total <= 1 {
+        return String::new();
     }
-
-    if let Ok(exe_path) = std::env::current_exe()
-        && let Some(exe_dir) = exe_path.parent()
-    {
-        let default_conf = exe_dir.join("m3u8dl.conf");
-        if default_conf.is_file()
-            && let Ok(content) = fs::read_to_string(&default_conf).await
-            && let Ok(tokens) = shell_words::split(&content)
-        {
-            expanded.extend(tokens);
-        }
+    if let Some(res) = &spec.resolution {
+        format!("_{res}")
+    } else if let Some(lang) = &spec.language {
+        format!("_{lang}_{idx}")
+    } else {
+        format!("_track{idx}")
     }
-
-    for arg in args.drain(1..) {
-        if let Some(path_str) = arg.strip_prefix('@') {
-            let content = fs::read_to_string(path_str)
-                .await
-                .with_context(|| format!("Failed to read response file: {path_str}"))?;
-            let tokens = shell_words::split(&content)
-                .with_context(|| format!("Invalid quoting in response file: {path_str}"))?;
-            expanded.extend(tokens);
-        } else {
-            expanded.push(arg);
-        }
-    }
-
-    Ok(expanded)
 }
 
-fn parse_headers(raw_headers: &[String]) -> HashMap<String, String> {
+/// Expands `@args.txt` arguments and auto-loads `m3u8dl.conf` next to the binary if present.
+fn expand_config_and_arg_files(raw_args: Vec<String>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(bin) = raw_args.first() {
+        out.push(bin.clone());
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let conf = dir.join("m3u8dl.conf");
+        if conf.is_file()
+            && let Ok(text) = std::fs::read_to_string(conf)
+            && let Ok(parsed) = shell_words::split(&text)
+        {
+            out.extend(parsed);
+        }
+    }
+
+    for arg in raw_args.into_iter().skip(1) {
+        if let Some(file_path) = arg.strip_prefix('@')
+            && Path::new(file_path).is_file()
+        {
+            let text = std::fs::read_to_string(file_path)?;
+            out.extend(shell_words::split(&text)?);
+        } else {
+            out.push(arg);
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_headers(raw: &[String]) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    for entry in raw_headers {
-        if let Some((k, v)) = entry.split_once(':') {
+    for item in raw {
+        if let Some((k, v)) = item.split_once(':') {
             map.insert(k.trim().to_string(), v.trim().to_string());
         }
     }
     map
 }
 
-async fn resolve_custom_hls_key(input: Option<&str>) -> Result<Option<Vec<u8>>> {
-    let Some(raw) = input else {
-        return Ok(None);
-    };
-    let path = Path::new(raw);
-    if path.is_file() {
-        let bytes = fs::read(path).await?;
-        return Ok(Some(bytes));
-    }
-    Ok(Some(parse_hex_bytes(raw)?))
-}
-
-fn parse_speed_limit(spec: &str) -> Option<u64> {
-    let s = spec.trim().to_ascii_uppercase();
-    if let Some(num) = s.strip_suffix('G') {
-        num.trim()
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v * 1024.0 * 1024.0 * 1024.0) as u64)
-    } else if let Some(num) = s.strip_suffix('M') {
-        num.trim()
-            .parse::<f64>()
-            .ok()
-            .map(|v| (v * 1024.0 * 1024.0) as u64)
-    } else if let Some(num) = s.strip_suffix('K') {
-        num.trim().parse::<f64>().ok().map(|v| (v * 1024.0) as u64)
-    } else {
-        s.parse::<u64>().ok()
-    }
-}
-
-fn parse_duration_limit(spec: &str) -> Option<u64> {
-    let parts: Vec<&str> = spec.trim().split(':').collect();
-    match parts.len() {
-        1 => parts[0].parse::<u64>().ok(),
-        2 => {
-            let m = parts[0].parse::<u64>().ok()?;
-            let s = parts[1].parse::<u64>().ok()?;
-            Some(m * 60 + s)
-        }
-        3 => {
-            let h = parts[0].parse::<u64>().ok()?;
-            let m = parts[1].parse::<u64>().ok()?;
-            let s = parts[2].parse::<u64>().ok()?;
-            Some(h * 3600 + m * 60 + s)
-        }
-        _ => None,
-    }
-}
-
 fn print_stream_table(streams: &[StreamSpec]) {
+    let term_cols = Term::stdout().size().1 as usize;
+    let compact = term_cols > 0 && term_cols < 80;
+
     println!("\nAvailable streams:");
-    for (idx, s) in streams.iter().enumerate() {
-        let kind = s
-            .media_type
-            .map(|t| format!("{t:?}"))
-            .unwrap_or_else(|| "Unknown".into());
-        let res = s.resolution.as_deref().unwrap_or("-");
+    for (i, s) in streams.iter().enumerate() {
+        let kind = match s.media_type {
+            Some(MediaType::Video) => "Video",
+            Some(MediaType::Audio) => "Audio",
+            Some(MediaType::Subtitles) => "Sub  ",
+            Some(MediaType::ClosedCaptions) => "CC   ",
+            None => "Track",
+        };
+        let detail = s
+            .resolution
+            .as_deref()
+            .or(s.channels.as_deref())
+            .unwrap_or("");
         let bw = s
             .bandwidth
             .map(|b| format!("{}/s", format_bytes(b / 8)))
-            .unwrap_or_else(|| "-".into());
-        let lang = s.language.as_deref().unwrap_or("-");
-        let name = s.name.as_deref().unwrap_or("-");
-        let codecs = s.codecs.as_deref().unwrap_or("-");
+            .unwrap_or_default();
+        let codec = s.codecs.as_deref().unwrap_or("");
+        let lang = s.language.as_deref().unwrap_or("");
         let dur = s
             .playlist
             .as_ref()
-            .map(|p| format_duration(p.total_duration))
-            .unwrap_or_else(|| "-".into());
+            .map(|p| {
+                if p.is_live {
+                    "LIVE".to_string()
+                } else {
+                    format_duration(p.total_duration)
+                }
+            })
+            .unwrap_or_default();
 
-        println!(
-            "  [{idx:>2}] {kind:<9} | {res:<10} | {bw:<11} | {codecs:<14} | lang={lang:<6} | {name} ({dur})"
-        );
+        if compact {
+            let mut parts: Vec<String> = Vec::new();
+            if !detail.is_empty() {
+                parts.push(detail.to_string());
+            }
+            if !bw.is_empty() {
+                parts.push(bw);
+            }
+            if !codec.is_empty() {
+                parts.push(codec.to_string());
+            }
+            if !lang.is_empty() {
+                parts.push(lang.to_string());
+            }
+            if !dur.is_empty() {
+                parts.push(dur);
+            }
+            println!("[{i:>2}] {kind} | {}", parts.join(" | "));
+        } else {
+            let lang_col = if lang.is_empty() {
+                String::new()
+            } else {
+                format!(" | {lang}")
+            };
+            println!("[{i:>2}] {kind} | {detail:<10} | {bw:<11} | {codec:<14}{lang_col} | {dur}");
+        }
     }
     println!();
 }
 
-fn select_streams(streams: &[StreamSpec], cli: &Cli) -> Result<Vec<StreamSpec>> {
-    let has_explicit_filter =
-        cli.select_video.is_some() || cli.select_audio.is_some() || cli.select_subtitle.is_some();
+fn select_streams(cli: &Cli, streams: &mut [StreamSpec]) -> Result<Vec<StreamSpec>> {
+    let has_filter = cli.auto_select
+        || cli.select_video.is_some()
+        || cli.select_audio.is_some()
+        || cli.select_subtitle.is_some();
 
-    if cli.auto_select || has_explicit_filter {
+    if has_filter {
         let mut chosen = Vec::new();
-
-        let video_rule =
-            cli.select_video
-                .as_deref()
-                .unwrap_or(if cli.auto_select { "best" } else { "" });
-        if !video_rule.is_empty() {
-            chosen.extend(filter_by_rule(streams, MediaType::Video, video_rule)?);
+        chosen.extend(filter_by_type(
+            streams,
+            MediaType::Video,
+            cli.select_video.as_deref().or(Some("best")),
+        )?);
+        chosen.extend(filter_by_type(
+            streams,
+            MediaType::Audio,
+            cli.select_audio.as_deref().or(Some("best")),
+        )?);
+        if !cli.drop_subtitle {
+            chosen.extend(filter_by_type(
+                streams,
+                MediaType::Subtitles,
+                cli.select_subtitle.as_deref().or(Some("all")),
+            )?);
         }
-
-        let audio_rule =
-            cli.select_audio
-                .as_deref()
-                .unwrap_or(if cli.auto_select { "best" } else { "" });
-        if !audio_rule.is_empty() {
-            chosen.extend(filter_by_rule(streams, MediaType::Audio, audio_rule)?);
-        }
-
-        let sub_rule = cli
-            .select_subtitle
-            .as_deref()
-            .unwrap_or(if cli.auto_select { "all" } else { "" });
-        if !sub_rule.is_empty() {
-            chosen.extend(filter_by_rule(streams, MediaType::Subtitles, sub_rule)?);
-        }
-
         return Ok(chosen);
     }
 
-    if streams.len() == 1 {
-        return Ok(streams.to_vec());
-    }
-
-    print!("Enter stream indices separated by comma or space (e.g. `0 1`, or `all`): ");
+    print!("Select tracks (e.g. `0 8`, `all`, or Enter for best): ");
     io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim();
 
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    let trimmed = input.trim();
-
+    if trimmed.is_empty() {
+        let mut chosen = Vec::new();
+        chosen.extend(filter_by_type(streams, MediaType::Video, Some("best"))?);
+        chosen.extend(filter_by_type(streams, MediaType::Audio, Some("best"))?);
+        return Ok(chosen);
+    }
     if trimmed.eq_ignore_ascii_case("all") {
         return Ok(streams.to_vec());
     }
 
     let mut chosen = Vec::new();
-    for token in trimmed.split([',', ' ']).filter(|t| !t.is_empty()) {
+    for token in trimmed.split(|c: char| c.is_whitespace() || c == ',') {
         if let Ok(idx) = token.parse::<usize>()
             && let Some(spec) = streams.get(idx)
         {
             chosen.push(spec.clone());
         }
     }
-
     Ok(chosen)
 }
 
-fn filter_by_rule(
+fn filter_by_type(
     streams: &[StreamSpec],
     target_type: MediaType,
-    rule: &str,
+    rule: Option<&str>,
 ) -> Result<Vec<StreamSpec>> {
+    let Some(rule_str) = rule else {
+        return Ok(Vec::new());
+    };
+
     let mut matching: Vec<StreamSpec> = streams
         .iter()
-        .filter(|s| {
-            s.media_type == Some(target_type)
-                || (target_type == MediaType::Video && s.media_type.is_none())
-        })
+        .filter(|s| s.media_type == Some(target_type))
         .cloned()
         .collect();
 
@@ -595,28 +552,62 @@ fn filter_by_rule(
 
     matching.sort_by_key(|s| s.bandwidth.unwrap_or(0));
 
-    match rule.trim().to_ascii_lowercase().as_str() {
-        "all" => Ok(matching),
-        "best" => Ok(matching.into_iter().rev().take(1).collect()),
+    match rule_str.to_ascii_lowercase().as_str() {
+        "best" => Ok(matching.pop().into_iter().collect()),
         "worst" => Ok(matching.into_iter().take(1).collect()),
-        "none" | "false" => Ok(Vec::new()),
+        "all" => Ok(matching),
         pattern => {
-            let re = Regex::new(pattern)
-                .map_err(|e| anyhow::anyhow!("Invalid selection regex '{pattern}': {e}"))?;
+            let re = Regex::new(pattern).map_err(|e| {
+                m3u8dl::error::M3u8dlError::Parse(format!("Invalid filter regex: {e}"))
+            })?;
             Ok(matching
                 .into_iter()
                 .filter(|s| {
                     let haystack = format!(
-                        "{} {} {} {} {}",
+                        "{} {} {} {}",
                         s.resolution.as_deref().unwrap_or(""),
                         s.language.as_deref().unwrap_or(""),
                         s.name.as_deref().unwrap_or(""),
-                        s.codecs.as_deref().unwrap_or(""),
-                        s.bandwidth.unwrap_or(0)
+                        s.codecs.as_deref().unwrap_or("")
                     );
                     re.is_match(&haystack)
                 })
                 .collect())
         }
+    }
+}
+
+fn parse_speed_limit(input: &str) -> Option<u64> {
+    let s = input.trim().to_ascii_uppercase();
+    if let Some(num) = s.strip_suffix('M') {
+        num.parse::<f64>()
+            .ok()
+            .map(|v| (v * 1024.0 * 1024.0) as u64)
+    } else if let Some(num) = s.strip_suffix('K') {
+        num.parse::<f64>().ok().map(|v| (v * 1024.0) as u64)
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+fn parse_record_limit(input: &str) -> Option<u64> {
+    if let Some(secs) = parse_iso8601_duration(input) {
+        return Some(secs as u64);
+    }
+    let parts: Vec<&str> = input.trim().split(':').collect();
+    match parts.len() {
+        1 => parts[0].parse().ok(),
+        2 => {
+            let m: u64 = parts[0].parse().ok()?;
+            let s: u64 = parts[1].parse().ok()?;
+            Some(m * 60 + s)
+        }
+        3 => {
+            let h: u64 = parts[0].parse().ok()?;
+            let m: u64 = parts[1].parse().ok()?;
+            let s: u64 = parts[2].parse().ok()?;
+            Some(h * 3600 + m * 60 + s)
+        }
+        _ => None,
     }
 }
