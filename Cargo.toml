@@ -1,0 +1,68 @@
+[package]
+name = "m3u8dl"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-Platform stream downloader for MPD/M3U8/ISM written in Rust"
+
+[[bin]]
+name = "m3u8dl"
+path = "src/main.rs"
+
+[dependencies]
+# Async Runtime & Concurrency
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+tokio-util = "0.7"
+
+# CLI, Config & Shell Completions
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4"
+shell-words = "1.1" # Parses @args.txt and config.conf files
+
+# HTTP Client (uses rustls for easy cross-compilation without OpenSSL)
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "cookies",
+    "gzip",
+    "brotli",
+    "zstd",
+    "stream",
+    "socks",
+] }
+url = "2.5"
+
+# Parsing (MPD/ISM XML, M3U8, JSON, Regex)
+quick-xml = { version = "0.37", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+base64 = "0.22"
+hex = "0.4"
+
+# Cryptography (HLS AES-128/256 CBC & ECB decryption)
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ecb = { version = "0.1", features = ["alloc"] }
+
+# Terminal UI & Logging
+indicatif = "0.17"
+console = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Error Handling & Filesystem Utilities
+thiserror = "2"
+anyhow = "1"
+chrono = "0.4"
+sha2 = "0.10" # Short hash generation for long filenames
+which = "7"   # Locating ffmpeg, mp4decrypt, and shaka-packager in PATH
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
