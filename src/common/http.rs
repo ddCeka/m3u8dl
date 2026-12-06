@@ -2,12 +2,16 @@ use crate::common::entity::ByteRange;
 use crate::error::{M3u8dlError, Result};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE, USER_AGENT};
 use reqwest::{Client, Proxy};
+use rustls::RootCertStore;
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Once;
 use std::time::Duration;
 use tokio::time::sleep;
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
 
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -50,11 +54,13 @@ impl HttpClient {
             }
         }
 
+        let tls_config = build_webpki_tls_config();
+
         let mut builder = Client::builder()
+            .use_preconfigured_tls(tls_config)
             .default_headers(default_headers)
             .timeout(Duration::from_secs(cfg.timeout_secs))
             .cookie_store(true)
-            // Keep HTTP/1.1 & HTTP/2 adaptive; some CDNs reject strict HTTP/2 prior knowledge.
             .pool_max_idle_per_host(32);
 
         if let Some(proxy_url) = &cfg.proxy {
@@ -115,6 +121,20 @@ impl HttpClient {
             }
         }
     }
+}
+
+/// Builds a pure-Rust TLS config backed by `webpki-roots` to avoid `rustls-platform-verifier` JNI crashes on Termux.
+fn build_webpki_tls_config() -> rustls::ClientConfig {
+    INSTALL_CRYPTO_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
 }
 
 fn is_retryable(err: &M3u8dlError) -> bool {

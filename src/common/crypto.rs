@@ -79,11 +79,11 @@ fn decrypt_cbc(data: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>> {
 fn decrypt_ecb(data: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     let mut buf = data.to_vec();
     let decrypted = match key.len() {
-        16 => Aes128EcbDec::new_from_slices(key)
+        16 => Aes128EcbDec::new_from_slice(key)
             .map_err(|e| M3u8dlError::Crypto(e.to_string()))?
             .decrypt_padded_mut::<Pkcs7>(&mut buf)
             .map_err(|e| M3u8dlError::Crypto(format!("AES-128-ECB unpad failed: {e}")))?,
-        32 => Aes256EcbDec::new_from_slices(key)
+        32 => Aes256EcbDec::new_from_slice(key)
             .map_err(|e| M3u8dlError::Crypto(e.to_string()))?
             .decrypt_padded_mut::<Pkcs7>(&mut buf)
             .map_err(|e| M3u8dlError::Crypto(format!("AES-256-ECB unpad failed: {e}")))?,

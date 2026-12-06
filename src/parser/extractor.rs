@@ -1,7 +1,9 @@
 use crate::common::entity::{ExtractorContext, ExtractorType, Playlist, StreamSpec};
 use crate::common::http::HttpClient;
 use crate::error::{M3u8dlError, Result};
+use crate::parser::dash::DashExtractor;
 use crate::parser::hls::HlsExtractor;
+use crate::parser::mss::MssExtractor;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::Path;
@@ -88,14 +90,16 @@ impl StreamDispatcher {
                 self.http.clone(),
                 self.options.clone(),
             ))),
-            ExtractorType::MpegDash => Err(M3u8dlError::Parse(
-                "DASH extractor not yet wired".to_string(),
-            )),
-            ExtractorType::Mss => Err(M3u8dlError::Parse(
-                "MSS extractor not yet wired".to_string(),
-            )),
+            ExtractorType::MpegDash => Ok(Box::new(DashExtractor::new(
+                self.http.clone(),
+                self.options.clone(),
+            ))),
+            ExtractorType::Mss => Ok(Box::new(MssExtractor::new(
+                self.http.clone(),
+                self.options.clone(),
+            ))),
             ExtractorType::HttpLive => Err(M3u8dlError::Parse(
-                "HTTP Live extractor not yet wired".to_string(),
+                "HTTP Live extractor not yet implemented".to_string(),
             )),
         }
     }
@@ -122,7 +126,7 @@ pub fn detect_extractor_type(content: &str, url: &str) -> Result<ExtractorType> 
     if path_lower.ends_with(".mpd") {
         return Ok(ExtractorType::MpegDash);
     }
-    if path_lower.ends_with(".ism/manifest") || path_lower.ends_with(".ism") {
+    if path_lower.contains(".ism") {
         return Ok(ExtractorType::Mss);
     }
 

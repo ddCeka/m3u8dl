@@ -13,13 +13,17 @@ fn test_http_client() -> HttpClient {
 #[test]
 fn detects_manifest_types_from_content_and_url() {
     assert_eq!(
-        detect_extractor_type("\u{feff}#EXTM3U\n#EXT-X-VERSION:3", "https://example.com").unwrap(),
+        detect_extractor_type(
+            "\u{feff}#EXTM3U\n#EXT-X-VERSION:3",
+            "https://example.com/live"
+        )
+        .unwrap(),
         ExtractorType::Hls
     );
     assert_eq!(
         detect_extractor_type(
             "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\">",
-            "https://example.com"
+            "https://example.com/stream"
         )
         .unwrap(),
         ExtractorType::MpegDash
@@ -27,24 +31,25 @@ fn detects_manifest_types_from_content_and_url() {
     assert_eq!(
         detect_extractor_type(
             "<SmoothStreamingMedia MajorVersion=\"2\">",
-            "https://example.com"
+            "https://example.com/Manifest"
         )
         .unwrap(),
         ExtractorType::Mss
     );
     assert_eq!(
-        detect_extractor_type("fallback", "https://example.com").unwrap(),
+        detect_extractor_type("fallback", "https://example.com/video/index.m3u8?token=abc")
+            .unwrap(),
         ExtractorType::Hls
     );
     assert_eq!(
-        detect_extractor_type("fallback", "https://example.com").unwrap(),
+        detect_extractor_type("fallback", "https://example.com/video/manifest.mpd").unwrap(),
         ExtractorType::MpegDash
     );
     assert_eq!(
-        detect_extractor_type("fallback", "https://example.com").unwrap(),
+        detect_extractor_type("fallback", "https://example.com/video.ism/Manifest").unwrap(),
         ExtractorType::Mss
     );
-    assert!(detect_extractor_type("unknown body", "https://example.com").is_err());
+    assert!(detect_extractor_type("unknown body", "https://example.com/blob").is_err());
 }
 
 #[tokio::test]
@@ -60,7 +65,7 @@ video_1080p/prog.m3u8
 
     let extractor = HlsExtractor::new(test_http_client(), ExtractorOptions::default());
     let ctx = ExtractorContext {
-        base_url: "https://example.com".to_string(),
+        base_url: "https://example.com/vod/master.m3u8".to_string(),
         headers: HashMap::new(),
         extractor_type: ExtractorType::Hls,
         raw_content: manifest.to_string(),
@@ -73,7 +78,7 @@ video_1080p/prog.m3u8
     assert_eq!(audio.media_type, Some(MediaType::Audio));
     assert_eq!(audio.language.as_deref(), Some("en"));
     assert_eq!(audio.default, Some(true));
-    assert_eq!(audio.url, "https://example.com");
+    assert_eq!(audio.url, "https://example.com/vod/audio_en/prog.m3u8");
 
     let sub = &streams[1];
     assert_eq!(sub.media_type, Some(MediaType::Subtitles));
@@ -103,7 +108,7 @@ seg_100.m4s
 seg_101.m4s
 #EXT-X-DISCONTINUITY
 #EXTINF:6.000,
-https://example.com
+https://ads.example.com/preroll_ad_01.m4s
 #EXT-X-ENDLIST
 "#;
 
@@ -113,7 +118,7 @@ https://example.com
     };
     let extractor = HlsExtractor::new(test_http_client(), options);
     let ctx = ExtractorContext {
-        base_url: "https://example.com".to_string(),
+        base_url: "https://example.com/hls/playlist.m3u8".to_string(),
         headers: HashMap::new(),
         extractor_type: ExtractorType::Hls,
         raw_content: manifest.to_string(),
@@ -127,7 +132,7 @@ https://example.com
     assert_eq!(playlist.total_segments(), 2);
 
     let init = playlist.media_init.as_ref().unwrap();
-    assert_eq!(init.url, "https://example.com");
+    assert_eq!(init.url, "https://example.com/hls/init.mp4");
     assert_eq!(init.byte_range.unwrap().start, 0);
     assert_eq!(init.byte_range.unwrap().length, 720);
 
@@ -167,7 +172,12 @@ fn parses_dash_mpd_segment_template_and_timeline() {
   </Period>
 </MPD>"#;
 
-    let streams = parse_mpd(mpd, "https://example.com", &ExtractorOptions::default()).unwrap();
+    let streams = parse_mpd(
+        mpd,
+        "https://example.com/dash/manifest.mpd",
+        &ExtractorOptions::default(),
+    )
+    .unwrap();
     assert_eq!(streams.len(), 2);
 
     let video = &streams[0];
@@ -176,16 +186,25 @@ fn parses_dash_mpd_segment_template_and_timeline() {
     assert!((video.frame_rate.unwrap() - 29.97).abs() < 0.01);
 
     let v_pl = video.playlist.as_ref().unwrap();
-    assert_eq!(v_pl.media_init.as_ref().unwrap().url, "https://example.com");
+    assert_eq!(
+        v_pl.media_init.as_ref().unwrap().url,
+        "https://example.com/dash/media/1080p/init.mp4"
+    );
     let v_segs = &v_pl.media_parts[0].media_segments;
     // `r="2"` in DASH means 1 initial segment + 2 repeats = 3 segments total.
     assert_eq!(v_segs.len(), 3);
-    assert_eq!(v_segs[0].url, "https://example.com");
-    assert_eq!(v_segs[2].url, "https://example.com");
+    assert_eq!(
+        v_segs[0].url,
+        "https://example.com/dash/media/1080p/seg_0.m4s"
+    );
+    assert_eq!(
+        v_segs[2].url,
+        "https://example.com/dash/media/1080p/seg_8000.m4s"
+    );
     assert_eq!(v_segs[0].encrypt_info.method, EncryptMethod::Cenc);
     assert_eq!(
         v_segs[0].encrypt_info.kid.as_deref(),
-        Some("123456781234123412341234567890ab")
+        Some("1234567812341234123412341234567890ab")
     );
 
     let audio = &streams[1];
@@ -194,8 +213,14 @@ fn parses_dash_mpd_segment_template_and_timeline() {
     let a_segs = &audio.playlist.as_ref().unwrap().media_parts[0].media_segments;
     // 12s total duration / 2s segment duration = 6 segments.
     assert_eq!(a_segs.len(), 6);
-    assert_eq!(a_segs[0].url, "https://example.com");
-    assert_eq!(a_segs[5].url, "https://example.com");
+    assert_eq!(
+        a_segs[0].url,
+        "https://example.com/dash/media/audio/seg_0001.m4a"
+    );
+    assert_eq!(
+        a_segs[5].url,
+        "https://example.com/dash/media/audio/seg_0006.m4a"
+    );
 }
 
 #[test]
@@ -214,7 +239,12 @@ fn parses_mss_ism_manifest() {
   </StreamIndex>
 </SmoothStreamingMedia>"#;
 
-    let streams = parse_ism(ism, "https://example.com", &ExtractorOptions::default()).unwrap();
+    let streams = parse_ism(
+        ism,
+        "https://example.com/smooth/movie.ism/Manifest",
+        &ExtractorOptions::default(),
+    )
+    .unwrap();
     assert_eq!(streams.len(), 2);
 
     let video = &streams[0];
@@ -223,7 +253,10 @@ fn parses_mss_ism_manifest() {
     let v_segs = &video.playlist.as_ref().unwrap().media_parts[0].media_segments;
     // `r="3"` in Smooth Streaming means 3 total chunks.
     assert_eq!(v_segs.len(), 3);
-    assert_eq!(v_segs[1].url, "https://example.com");
+    assert_eq!(
+        v_segs[1].url,
+        "https://example.com/smooth/movie.ism/QualityLevels(3000000)/Fragments(video=20000000)"
+    );
 
     let audio = &streams[1];
     assert_eq!(audio.media_type, Some(MediaType::Audio));

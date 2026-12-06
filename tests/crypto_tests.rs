@@ -29,7 +29,7 @@ fn encrypt_aes256_cbc(plaintext: &[u8], key: &[u8; 32], iv: &[u8; 16]) -> Vec<u8
 fn encrypt_aes128_ecb(plaintext: &[u8], key: &[u8; 16]) -> Vec<u8> {
     let mut buf = vec![0u8; plaintext.len() + 16];
     buf[..plaintext.len()].copy_from_slice(plaintext);
-    Aes128EcbEnc::new_from_slices(key)
+    Aes128EcbEnc::new_from_slice(key)
         .unwrap()
         .encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len())
         .unwrap()
