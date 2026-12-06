@@ -5,7 +5,6 @@ use url::Url;
 
 const INVALID_FILENAME_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
-/// Replaces OS-illegal filename characters and trims trailing dots/spaces required by Windows.
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -26,7 +25,6 @@ pub fn sanitize_file_name(name: &str) -> String {
     }
 }
 
-/// Truncates a filename safely on UTF-8 char boundaries, appending a short SHA-256 suffix to prevent collisions.
 pub fn truncate_file_name(name: &str, max_bytes: usize) -> String {
     if name.len() <= max_bytes {
         return name.to_string();
@@ -49,7 +47,6 @@ pub fn truncate_file_name(name: &str, max_bytes: usize) -> String {
     format!("{}{}", &name[..end], suffix)
 }
 
-/// Resolves a relative segment or playlist URI against a base manifest URL.
 pub fn combine_url(base_url: &str, relative_url: &str) -> Result<String> {
     let trimmed = relative_url.trim();
     if trimmed.starts_with("http://")
@@ -64,18 +61,31 @@ pub fn combine_url(base_url: &str, relative_url: &str) -> Result<String> {
     Ok(joined.to_string())
 }
 
-/// Extracts a clean base filename from a URL path, falling back to a timestamp if absent.
 pub fn infer_save_name(input_url: &str) -> String {
     if let Ok(parsed) = Url::parse(input_url)
-        && let Some(stem) = parsed
-            .path_segments()
-            .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
-            .and_then(|file| Path::new(file).file_stem())
-            .and_then(|s| s.to_str())
+        && let Some(segments) = parsed.path_segments()
     {
-        let sanitized = sanitize_file_name(stem);
-        if !sanitized.is_empty() && sanitized != "output" {
-            return truncate_file_name(&sanitized, 180);
+        let non_empty: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
+        if let Some(&last) = non_empty.last() {
+            let last_stem = Path::new(last)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(last);
+
+            let candidate = if last_stem.eq_ignore_ascii_case("manifest") && non_empty.len() >= 2 {
+                let prev = non_empty[non_empty.len() - 2];
+                Path::new(prev)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(last_stem)
+            } else {
+                last_stem
+            };
+
+            let sanitized = sanitize_file_name(candidate);
+            if !sanitized.is_empty() && sanitized != "output" {
+                return truncate_file_name(&sanitized, 180);
+            }
         }
     }
 
@@ -83,7 +93,6 @@ pub fn infer_save_name(input_url: &str) -> String {
     format!("m3u8dl_{now}")
 }
 
-/// Formats byte counts into human-readable units (e.g., `12.45 MB`).
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;
@@ -101,7 +110,6 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Formats seconds into `HH:MM:SS` or `MM:SS`.
 pub fn format_duration(total_secs: f64) -> String {
     let secs = total_secs.max(0.0).round() as u64;
     let h = secs / 3600;
@@ -115,7 +123,6 @@ pub fn format_duration(total_secs: f64) -> String {
     }
 }
 
-/// Resolves an external binary from an explicit CLI path, next to the current executable, or in `PATH`.
 pub fn find_binary(custom_path: Option<&Path>, tool_name: &str) -> Result<PathBuf> {
     if let Some(path) = custom_path {
         if path.is_file() {
@@ -127,7 +134,6 @@ pub fn find_binary(custom_path: Option<&Path>, tool_name: &str) -> Result<PathBu
         });
     }
 
-    // Check alongside the m3u8dl executable first to mirror N_m3u8DL-RE portable folder behavior.
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
     {
@@ -147,7 +153,6 @@ pub fn find_binary(custom_path: Option<&Path>, tool_name: &str) -> Result<PathBu
     })
 }
 
-/// Parses ISO-8601 durations (e.g., `PT1H2M3.5S`) commonly found in DASH MPD manifests.
 pub fn parse_iso8601_duration(input: &str) -> Option<f64> {
     let s = input.trim().strip_prefix("PT")?;
     let mut total = 0.0;
