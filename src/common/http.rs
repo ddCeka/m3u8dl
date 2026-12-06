@@ -123,7 +123,7 @@ impl HttpClient {
     }
 }
 
-/// Builds a pure-Rust TLS config backed by `webpki-roots` to avoid `rustls-platform-verifier` JNI crashes on Termux.
+#[allow(deprecated)]
 fn build_webpki_tls_config() -> rustls::ClientConfig {
     INSTALL_CRYPTO_PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();

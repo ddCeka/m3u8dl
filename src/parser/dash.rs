@@ -140,7 +140,7 @@ impl SegmentList {
 struct SegmentBase {
     initialization_url: Option<String>,
     initialization_range: Option<ByteRange>,
-    index_range: Option<ByteRange>,
+    _index_range: Option<ByteRange>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -328,7 +328,7 @@ pub fn parse_mpd(
                         active_base = Some(SegmentBase {
                             initialization_url: None,
                             initialization_range: None,
-                            index_range: attr_str(e, "indexRange")
+                            _index_range: attr_str(e, "indexRange")
                                 .and_then(|r| parse_dash_range(&r)),
                         });
                     }

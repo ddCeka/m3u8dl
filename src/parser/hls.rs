@@ -8,6 +8,7 @@ use crate::common::util::combine_url;
 use crate::error::{M3u8dlError, Result};
 use crate::parser::extractor::{ExtractorOptions, StreamExtractor};
 use async_trait::async_trait;
+use base64::Engine;
 use std::collections::HashMap;
 
 pub struct HlsExtractor {
@@ -22,10 +23,11 @@ impl HlsExtractor {
 
     pub async fn parse_manifest(&self, content: &str, base_url: &str) -> Result<Vec<StreamSpec>> {
         let cleaned = content.trim_start_matches('\u{feff}');
-        if cleaned.contains("#EXT-X-STREAM-INF") || cleaned.contains("#EXT-X-MEDIA") {
+        if cleaned.contains("#EXT-X-STREAM-INF") || cleaned.contains("#EXT-X-I-FRAME-STREAM-INF") {
             self.parse_master_playlist(cleaned, base_url)
         } else {
             let playlist = self.parse_media_playlist(cleaned, base_url).await?;
+            let ext = infer_segment_extension(&playlist);
             Ok(vec![StreamSpec {
                 media_type: None,
                 group_id: None,
@@ -39,7 +41,7 @@ impl HlsExtractor {
                 resolution: None,
                 frame_rate: None,
                 channels: None,
-                extension: Some(infer_hls_extension(&playlist)),
+                extension: Some(ext),
                 url: base_url.to_string(),
                 original_url: base_url.to_string(),
                 playlist: Some(playlist),
@@ -50,7 +52,7 @@ impl HlsExtractor {
 
     fn parse_master_playlist(&self, content: &str, base_url: &str) -> Result<Vec<StreamSpec>> {
         let mut streams = Vec::new();
-        let mut pending_stream_inf: Option<HashMap<String, String>> = None;
+        let mut pending_stream_attrs: Option<HashMap<String, String>> = None;
 
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -58,88 +60,73 @@ impl HlsExtractor {
                 continue;
             }
 
-            if let Some(attr_str) = line.strip_prefix("#EXT-X-MEDIA:") {
-                let attrs = parse_attribute_list(attr_str);
-                let Some(uri) = attrs.get("URI") else {
-                    continue;
-                };
-                let resolved_url = combine_url(base_url, uri)?;
+            if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
+                let attrs = parse_tag_attributes(rest);
                 let media_type = match attrs.get("TYPE").map(String::as_str) {
                     Some("AUDIO") => Some(MediaType::Audio),
-                    Some("VIDEO") => Some(MediaType::Video),
                     Some("SUBTITLES") => Some(MediaType::Subtitles),
                     Some("CLOSED-CAPTIONS") => Some(MediaType::ClosedCaptions),
+                    Some("VIDEO") => Some(MediaType::Video),
                     _ => None,
                 };
-                let extension = match media_type {
-                    Some(MediaType::Subtitles) => Some("vtt".to_string()),
-                    Some(MediaType::Audio) => Some("m4a".to_string()),
-                    _ => Some("ts".to_string()),
-                };
 
-                streams.push(StreamSpec {
-                    media_type,
-                    group_id: attrs.get("GROUP-ID").cloned(),
-                    language: attrs.get("LANGUAGE").cloned(),
-                    name: attrs.get("NAME").cloned(),
-                    default: attrs.get("DEFAULT").map(|v| v == "YES"),
-                    autoselect: attrs.get("AUTOSELECT").map(|v| v == "YES"),
-                    characteristics: attrs.get("CHARACTERISTICS").cloned(),
-                    bandwidth: None,
-                    codecs: None,
-                    resolution: None,
-                    frame_rate: None,
-                    channels: attrs.get("CHANNELS").cloned(),
-                    extension,
-                    url: resolved_url.clone(),
-                    original_url: resolved_url,
-                    playlist: None,
-                    period_id: None,
-                });
-            } else if let Some(attr_str) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-                pending_stream_inf = Some(parse_attribute_list(attr_str));
-            } else if !line.starts_with('#') {
-                if let Some(attrs) = pending_stream_inf.take() {
-                    let resolved_url = combine_url(base_url, line)?;
-                    let bandwidth = attrs
-                        .get("BANDWIDTH")
-                        .or_else(|| attrs.get("AVERAGE-BANDWIDTH"))
-                        .and_then(|v| v.parse::<u64>().ok());
-                    let frame_rate = attrs.get("FRAME-RATE").and_then(|v| v.parse::<f64>().ok());
-                    let codecs = attrs.get("CODECS").cloned();
-
-                    // Streams with `mp4a` or `ec-3` only and no resolution are audio-only variants.
-                    let is_audio_only = attrs.get("RESOLUTION").is_none()
-                        && codecs.as_deref().is_some_and(|c| {
-                            !c.contains("avc")
-                                && !c.contains("hvc")
-                                && !c.contains("hev")
-                                && !c.contains("vp9")
-                                && !c.contains("av01")
-                        });
-
-                    let media_type = if is_audio_only {
-                        Some(MediaType::Audio)
-                    } else {
-                        Some(MediaType::Video)
+                if let Some(uri) = attrs.get("URI") {
+                    let resolved = combine_url(base_url, uri)?;
+                    let extension = match media_type {
+                        Some(MediaType::Subtitles) => Some("vtt".to_string()),
+                        Some(MediaType::Audio) => Some("m4a".to_string()),
+                        _ => Some("ts".to_string()),
                     };
 
                     streams.push(StreamSpec {
                         media_type,
-                        group_id: attrs.get("AUDIO").cloned(),
-                        language: None,
+                        group_id: attrs.get("GROUP-ID").cloned(),
+                        language: attrs.get("LANGUAGE").cloned(),
                         name: attrs.get("NAME").cloned(),
+                        default: attrs.get("DEFAULT").map(|v| v.eq_ignore_ascii_case("YES")),
+                        autoselect: attrs
+                            .get("AUTOSELECT")
+                            .map(|v| v.eq_ignore_ascii_case("YES")),
+                        characteristics: attrs.get("CHARACTERISTICS").cloned(),
+                        bandwidth: None,
+                        codecs: None,
+                        resolution: None,
+                        frame_rate: None,
+                        channels: attrs.get("CHANNELS").cloned(),
+                        extension,
+                        url: resolved.clone(),
+                        original_url: resolved,
+                        playlist: None,
+                        period_id: None,
+                    });
+                }
+            } else if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+                pending_stream_attrs = Some(parse_tag_attributes(rest));
+            } else if !line.starts_with('#') {
+                if let Some(attrs) = pending_stream_attrs.take() {
+                    let resolved = combine_url(base_url, line)?;
+                    let bandwidth = attrs
+                        .get("AVERAGE-BANDWIDTH")
+                        .or_else(|| attrs.get("BANDWIDTH"))
+                        .and_then(|v| v.parse::<u64>().ok());
+                    let frame_rate = attrs.get("FRAME-RATE").and_then(|v| v.parse::<f64>().ok());
+
+                    streams.push(StreamSpec {
+                        media_type: Some(MediaType::Video),
+                        group_id: None,
+                        language: None,
+                        name: None,
                         default: None,
                         autoselect: None,
                         characteristics: None,
                         bandwidth,
-                        codecs,
+                        codecs: attrs.get("CODECS").cloned(),
                         resolution: attrs.get("RESOLUTION").cloned(),
                         frame_rate,
                         channels: None,
-                        extension: Some(if is_audio_only { "m4a" } else { "ts" }.to_string()),
-                        url: resolved_url.clone(),
-                        original_url: resolved_url,
+                        extension: Some("ts".to_string()),
+                        url: resolved.clone(),
+                        original_url: resolved,
                         playlist: None,
                         period_id: None,
                     });
@@ -151,21 +138,19 @@ impl HlsExtractor {
     }
 
     async fn parse_media_playlist(&self, content: &str, base_url: &str) -> Result<Playlist> {
-        let mut is_live = true;
-        let mut refresh_interval = 5.0_f64;
+        let mut target_duration: f64 = 5.0;
         let mut media_sequence: u64 = 0;
-        let mut current_encrypt = self.default_encrypt_info();
-        let mut key_cache: HashMap<String, Vec<u8>> = HashMap::new();
-
+        let mut is_live = true;
         let mut media_init: Option<MediaSegment> = None;
-        let mut parts: Vec<MediaPart> = Vec::new();
-        let mut current_segments: Vec<MediaSegment> = Vec::new();
-
+        let mut current_encrypt = self.initial_custom_encrypt();
+        let mut next_byte_range: Option<ByteRange> = None;
+        let mut last_byte_end: u64 = 0;
         let mut pending_duration: Option<f64> = None;
         let mut pending_title: Option<String> = None;
-        let mut pending_byte_range: Option<ByteRange> = None;
-        let mut last_range_end: u64 = 0;
-        let mut next_is_discontinuity = false;
+        let mut pending_discontinuity = false;
+
+        let mut parts: Vec<MediaPart> = vec![MediaPart::default()];
+        let mut key_cache: HashMap<String, Vec<u8>> = HashMap::new();
 
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -173,38 +158,32 @@ impl HlsExtractor {
                 continue;
             }
 
-            if line == "#EXT-X-ENDLIST" {
-                is_live = false;
-            } else if let Some(val) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            if let Some(val) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
                 if let Ok(td) = val.trim().parse::<f64>() {
-                    refresh_interval = (td / 2.0).max(1.0);
+                    target_duration = td;
                 }
             } else if let Some(val) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
                 if let Ok(seq) = val.trim().parse::<u64>() {
                     media_sequence = seq;
                 }
+            } else if line == "#EXT-X-ENDLIST" {
+                is_live = false;
             } else if line == "#EXT-X-DISCONTINUITY" {
-                next_is_discontinuity = true;
-                if !current_segments.is_empty() {
-                    parts.push(MediaPart {
-                        media_segments: std::mem::take(&mut current_segments),
-                    });
+                pending_discontinuity = true;
+                if !parts.last().is_none_or(|p| p.media_segments.is_empty()) {
+                    parts.push(MediaPart::default());
                 }
-            } else if let Some(attr_str) = line.strip_prefix("#EXT-X-KEY:") {
-                current_encrypt = self
-                    .resolve_key_tag(attr_str, base_url, &mut key_cache)
-                    .await?;
-            } else if let Some(attr_str) = line.strip_prefix("#EXT-X-MAP:") {
-                let attrs = parse_attribute_list(attr_str);
+            } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+                let attrs = parse_tag_attributes(rest);
                 if let Some(uri) = attrs.get("URI") {
-                    let init_url = combine_url(base_url, uri)?;
+                    let resolved = combine_url(base_url, uri)?;
                     let byte_range = attrs
                         .get("BYTERANGE")
                         .and_then(|br| parse_byte_range(br, 0));
                     media_init = Some(MediaSegment {
                         index: 0,
                         duration: 0.0,
-                        url: init_url,
+                        url: resolved,
                         title: None,
                         byte_range,
                         encrypt_info: current_encrypt.clone(),
@@ -212,56 +191,65 @@ impl HlsExtractor {
                         downloaded_bytes: None,
                     });
                 }
-            } else if let Some(br_str) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-                if let Some(br) = parse_byte_range(br_str, last_range_end) {
-                    last_range_end = br.start + br.length;
-                    pending_byte_range = Some(br);
+            } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+                if self.options.custom_key.is_none() {
+                    current_encrypt = self
+                        .resolve_ext_x_key(rest, base_url, &mut key_cache)
+                        .await?;
                 }
-            } else if let Some(inf) = line.strip_prefix("#EXTINF:") {
-                let (dur_part, title_part) = inf.split_once(',').unwrap_or((inf, ""));
-                pending_duration = dur_part.trim().parse::<f64>().ok();
-                let trimmed_title = title_part.trim();
-                pending_title = if trimmed_title.is_empty() {
+            } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+                next_byte_range = parse_byte_range(rest.trim(), last_byte_end);
+            } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+                let (dur_str, title_str) = rest.split_once(',').unwrap_or((rest, ""));
+                pending_duration = dur_str.trim().parse::<f64>().ok();
+                let t = title_str.trim();
+                pending_title = if t.is_empty() {
                     None
                 } else {
-                    Some(trimmed_title.to_string())
+                    Some(t.to_string())
                 };
             } else if !line.starts_with('#') {
                 let duration = pending_duration.take().unwrap_or(0.0);
                 let title = pending_title.take();
-                let byte_range = pending_byte_range.take();
-                let seg_url = combine_url(base_url, line)?;
+                let byte_range = next_byte_range.take();
+                if let Some(br) = byte_range {
+                    last_byte_end = br.start + br.length;
+                }
 
+                let resolved_url = combine_url(base_url, line)?;
                 let is_ad = self
                     .options
                     .ad_keywords
                     .iter()
-                    .any(|kw| !kw.is_empty() && seg_url.contains(kw));
+                    .any(|kw| !kw.is_empty() && resolved_url.contains(kw));
 
-                if !is_ad {
-                    current_segments.push(MediaSegment {
-                        index: media_sequence,
-                        duration,
-                        url: seg_url,
-                        title,
-                        byte_range,
-                        encrypt_info: current_encrypt.clone(),
-                        is_discontinuity: next_is_discontinuity,
-                        downloaded_bytes: None,
-                    });
+                let seg_idx = media_sequence;
+                media_sequence += 1;
+
+                if is_ad {
+                    pending_discontinuity = false;
+                    continue;
                 }
 
-                media_sequence += 1;
-                next_is_discontinuity = false;
+                let seg = MediaSegment {
+                    index: seg_idx,
+                    duration,
+                    url: resolved_url,
+                    title,
+                    byte_range,
+                    encrypt_info: current_encrypt.clone(),
+                    is_discontinuity: pending_discontinuity,
+                    downloaded_bytes: None,
+                };
+                pending_discontinuity = false;
+
+                if let Some(part) = parts.last_mut() {
+                    part.media_segments.push(seg);
+                }
             }
         }
 
-        if !current_segments.is_empty() {
-            parts.push(MediaPart {
-                media_segments: current_segments,
-            });
-        }
-
+        parts.retain(|p| !p.media_segments.is_empty());
         let total_duration = parts
             .iter()
             .flat_map(|p| p.media_segments.iter())
@@ -271,18 +259,18 @@ impl HlsExtractor {
         Ok(Playlist {
             url: base_url.to_string(),
             is_live,
-            refresh_interval,
+            refresh_interval: (target_duration / 2.0).max(1.0),
             total_duration,
             media_init,
             media_parts: parts,
         })
     }
 
-    fn default_encrypt_info(&self) -> EncryptInfo {
+    fn initial_custom_encrypt(&self) -> EncryptInfo {
         if let Some(key) = &self.options.custom_key {
             let method = match self.options.custom_method.as_deref() {
-                Some("AES-128-ECB") => EncryptMethod::Aes128Ecb,
-                Some("CENC") => EncryptMethod::Cenc,
+                Some(m) if m.eq_ignore_ascii_case("AES-128-ECB") => EncryptMethod::Aes128Ecb,
+                Some(m) if m.eq_ignore_ascii_case("CHACHA20") => EncryptMethod::Chacha20,
                 _ => EncryptMethod::Aes128,
             };
             EncryptInfo {
@@ -297,82 +285,56 @@ impl HlsExtractor {
         }
     }
 
-    async fn resolve_key_tag(
+    async fn resolve_ext_x_key(
         &self,
-        attr_str: &str,
+        raw_attrs: &str,
         base_url: &str,
-        key_cache: &mut HashMap<String, Vec<u8>>,
+        cache: &mut HashMap<String, Vec<u8>>,
     ) -> Result<EncryptInfo> {
-        let attrs = parse_attribute_list(attr_str);
-        let method_raw = attrs.get("METHOD").map(String::as_str).unwrap_or("NONE");
+        let attrs = parse_tag_attributes(raw_attrs);
+        let method = match attrs.get("METHOD").map(String::as_str) {
+            Some("NONE") | None => return Ok(EncryptInfo::default()),
+            Some("AES-128") => EncryptMethod::Aes128,
+            Some("AES-128-ECB") => EncryptMethod::Aes128Ecb,
+            Some("SAMPLE-AES") => EncryptMethod::SampleAes,
+            Some("SAMPLE-AES-CTR") => EncryptMethod::SampleAesCtr,
+            _ => EncryptMethod::Unknown,
+        };
 
-        if method_raw == "NONE" {
-            return Ok(EncryptInfo::default());
+        let iv = match attrs.get("IV") {
+            Some(iv_hex) => Some(parse_hex_bytes(iv_hex)?),
+            None => None,
+        };
+
+        let mut key_bytes = None;
+        let mut resolved_uri = None;
+
+        if let Some(uri) = attrs.get("URI") {
+            let full_uri = combine_url(base_url, uri)?;
+            resolved_uri = Some(full_uri.clone());
+
+            if let Some(cached) = cache.get(&full_uri) {
+                key_bytes = Some(cached.clone());
+            } else if let Some(b64_part) = full_uri.split_once(";base64,").map(|(_, d)| d) {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(b64_part.trim())
+                    .map_err(|e| M3u8dlError::Crypto(format!("Invalid base64 key URI: {e}")))?;
+                cache.insert(full_uri, decoded.clone());
+                key_bytes = Some(decoded);
+            } else if full_uri.starts_with("http://") || full_uri.starts_with("https://") {
+                let fetched = self.http.get_bytes(&full_uri, None).await?;
+                cache.insert(full_uri, fetched.clone());
+                key_bytes = Some(fetched);
+            }
         }
-
-        let method = if let Some(custom) = &self.options.custom_method {
-            match custom.as_str() {
-                "AES-128" => EncryptMethod::Aes128,
-                "AES-128-ECB" => EncryptMethod::Aes128Ecb,
-                "SAMPLE-AES" => EncryptMethod::SampleAes,
-                "SAMPLE-AES-CTR" => EncryptMethod::SampleAesCtr,
-                "CENC" => EncryptMethod::Cenc,
-                _ => EncryptMethod::Unknown,
-            }
-        } else {
-            match method_raw {
-                "AES-128" => EncryptMethod::Aes128,
-                "SAMPLE-AES" => EncryptMethod::SampleAes,
-                "SAMPLE-AES-CTR" => EncryptMethod::SampleAesCtr,
-                _ => EncryptMethod::Unknown,
-            }
-        };
-
-        let iv = if let Some(custom_iv) = &self.options.custom_iv {
-            Some(custom_iv.clone())
-        } else if let Some(iv_hex) = attrs.get("IV") {
-            Some(parse_hex_bytes(iv_hex)?)
-        } else {
-            None
-        };
-
-        let key_uri = attrs.get("URI").cloned();
-        let key = if let Some(custom_key) = &self.options.custom_key {
-            Some(custom_key.clone())
-        } else if let Some(uri) = &key_uri {
-            let resolved_uri = combine_url(base_url, uri)?;
-            if let Some(cached) = key_cache.get(&resolved_uri) {
-                Some(cached.clone())
-            } else {
-                let fetched = self.fetch_key_bytes(&resolved_uri).await?;
-                key_cache.insert(resolved_uri, fetched.clone());
-                Some(fetched)
-            }
-        } else {
-            None
-        };
 
         Ok(EncryptInfo {
             method,
-            key,
+            key: key_bytes,
             iv,
-            key_uri,
+            key_uri: resolved_uri,
             kid: None,
         })
-    }
-
-    async fn fetch_key_bytes(&self, uri: &str) -> Result<Vec<u8>> {
-        if let Some(b64_part) = uri.strip_prefix("data:") {
-            let (_, payload) = b64_part
-                .split_once(";base64,")
-                .ok_or_else(|| M3u8dlError::Crypto("Unsupported non-base64 key data URI".into()))?;
-            use base64::Engine;
-            return base64::engine::general_purpose::STANDARD
-                .decode(payload.trim())
-                .map_err(|e| M3u8dlError::Crypto(format!("Invalid base64 key URI: {e}")));
-        }
-
-        self.http.get_bytes(uri, None).await
     }
 }
 
@@ -406,74 +368,78 @@ impl StreamExtractor for HlsExtractor {
     }
 }
 
-/// Parses RFC 8216 `KEY=VALUE` attribute lists while respecting quoted values containing commas.
-fn parse_attribute_list(input: &str) -> HashMap<String, String> {
+fn parse_tag_attributes(input: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut key = String::new();
     let mut val = String::new();
-    let mut in_key = true;
     let mut in_quotes = false;
+    let mut reading_val = false;
 
     for ch in input.chars() {
-        if in_key {
-            if ch == '=' {
-                in_key = false;
-            } else {
-                key.push(ch);
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '=' if !in_quotes && !reading_val => reading_val = true,
+            ',' if !in_quotes => {
+                if !key.is_empty() {
+                    map.insert(key.trim().to_string(), val.trim().to_string());
+                }
+                key.clear();
+                val.clear();
+                reading_val = false;
             }
-        } else if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if ch == ',' && !in_quotes {
-            map.insert(key.trim().to_string(), val.trim().to_string());
-            key.clear();
-            val.clear();
-            in_key = true;
-        } else {
-            val.push(ch);
+            _ => {
+                if reading_val {
+                    val.push(ch);
+                } else {
+                    key.push(ch);
+                }
+            }
         }
     }
 
-    if !key.trim().is_empty() {
+    if !key.is_empty() {
         map.insert(key.trim().to_string(), val.trim().to_string());
     }
-
     map
 }
 
-fn parse_byte_range(raw: &str, default_offset: u64) -> Option<ByteRange> {
+fn parse_byte_range(raw: &str, default_start: u64) -> Option<ByteRange> {
     let trimmed = raw.trim().trim_matches('"');
-    if let Some((len_str, offset_str)) = trimmed.split_once('@') {
+    if let Some((len_str, start_str)) = trimmed.split_once('@') {
         Some(ByteRange {
-            start: offset_str.parse().ok()?,
+            start: start_str.parse().ok()?,
             length: len_str.parse().ok()?,
         })
     } else {
         Some(ByteRange {
-            start: default_offset,
+            start: default_start,
             length: trimmed.parse().ok()?,
         })
     }
 }
 
-fn infer_hls_extension(playlist: &Playlist) -> String {
-    if playlist.media_init.is_some() {
-        return "mp4".to_string();
+fn infer_segment_extension(playlist: &Playlist) -> String {
+    let sample_url = playlist
+        .media_init
+        .as_ref()
+        .map(|s| s.url.as_str())
+        .or_else(|| {
+            playlist
+                .media_parts
+                .first()
+                .and_then(|p| p.media_segments.first())
+                .map(|s| s.url.as_str())
+        })
+        .unwrap_or("");
+
+    let path = sample_url.split('?').next().unwrap_or(sample_url);
+    if path.ends_with(".m4s") || path.ends_with(".mp4") {
+        "mp4".to_string()
+    } else if path.ends_with(".m4a") {
+        "m4a".to_string()
+    } else if path.ends_with(".vtt") {
+        "vtt".to_string()
+    } else {
+        "ts".to_string()
     }
-    if let Some(first_seg) = playlist
-        .media_parts
-        .first()
-        .and_then(|p| p.media_segments.first())
-    {
-        let path = first_seg.url.split('?').next().unwrap_or(&first_seg.url);
-        if path.ends_with(".m4s") || path.ends_with(".mp4") {
-            return "mp4".to_string();
-        }
-        if path.ends_with(".vtt") {
-            return "vtt".to_string();
-        }
-        if path.ends_with(".aac") {
-            return "aac".to_string();
-        }
-    }
-    "ts".to_string()
 }

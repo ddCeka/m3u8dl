@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use m3u8dl::common::crypto::parse_hex_bytes;
-use m3u8dl::common::entity::{EncryptMethod, MediaType, OutputFile, StreamSpec};
+use m3u8dl::common::entity::{EncryptMethod, MediaType, StreamSpec};
 use m3u8dl::common::http::{HttpClient, HttpConfig};
 use m3u8dl::common::util::{format_bytes, format_duration, infer_save_name, sanitize_file_name};
 use m3u8dl::downloader::manager::{DownloadConfig, DownloadManager};

@@ -143,6 +143,7 @@ https://ads.example.com/preroll_ad_01.m4s
         seg0.encrypt_info.key.as_deref(),
         Some(&[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15][..])
     );
+    assert!(seg0.byte_range.is_none());
 
     let seg1 = &playlist.media_parts[0].media_segments[1];
     assert_eq!(seg1.index, 101);
@@ -204,7 +205,7 @@ fn parses_dash_mpd_segment_template_and_timeline() {
     assert_eq!(v_segs[0].encrypt_info.method, EncryptMethod::Cenc);
     assert_eq!(
         v_segs[0].encrypt_info.kid.as_deref(),
-        Some("1234567812341234123412341234567890ab")
+        Some("123456781234123412341234567890ab")
     );
 
     let audio = &streams[1];

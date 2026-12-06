@@ -68,14 +68,14 @@ struct ChunkEntry {
 
 #[derive(Debug, Clone, Default)]
 struct QualityLevel {
-    index: usize,
+    _index: usize,
     bitrate: Option<u64>,
     four_cc: Option<String>,
-    codec_private_data: Option<String>,
+    _codec_private_data: Option<String>,
     max_width: Option<u32>,
     max_height: Option<u32>,
     channels: Option<String>,
-    sampling_rate: Option<u32>,
+    _sampling_rate: Option<u32>,
     custom_attributes: HashMap<String, String>,
 }
 
@@ -354,16 +354,16 @@ fn parse_stream_index_attrs(e: &BytesStart<'_>) -> StreamIndex {
 
 fn parse_quality_level_attrs(e: &BytesStart<'_>, fallback_index: usize) -> QualityLevel {
     QualityLevel {
-        index: attr_u64(e, "Index")
+        _index: attr_u64(e, "Index")
             .map(|v| v as usize)
             .unwrap_or(fallback_index),
         bitrate: attr_u64(e, "Bitrate"),
         four_cc: attr_str(e, "FourCC"),
-        codec_private_data: attr_str(e, "CodecPrivateData"),
+        _codec_private_data: attr_str(e, "CodecPrivateData"),
         max_width: attr_u64(e, "MaxWidth").map(|v| v as u32),
         max_height: attr_u64(e, "MaxHeight").map(|v| v as u32),
         channels: attr_str(e, "Channels"),
-        sampling_rate: attr_u64(e, "SamplingRate").map(|v| v as u32),
+        _sampling_rate: attr_u64(e, "SamplingRate").map(|v| v as u32),
         custom_attributes: HashMap::new(),
     }
 }
