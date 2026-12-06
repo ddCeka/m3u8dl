@@ -1,4 +1,5 @@
 use crate::common::util::format_bytes;
+use console::Term;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,38 +27,48 @@ impl DownloadProgress {
         }
     }
 
-    /// Creates a styled progress bar for a single audio, video, or subtitle track.
     pub fn add_track_bar(&self, label: &str, total_segments: u64) -> TrackProgress {
+        let cols = Term::stdout().size().1 as usize;
+        let is_narrow = cols > 0 && cols < 80;
+        let (prefix_w, bar_w) = if is_narrow { (16, 12) } else { (22, 28) };
+        let clean_label = truncate_label(label, prefix_w);
+
         let bar = if total_segments > 0 {
             let pb = self.multi.add(ProgressBar::new(total_segments));
+            let template = format!(
+                "{{prefix:<{prefix_w}.bold.cyan}} [{{bar:{bar_w}.green/white}}] {{pos}}/{{len}} {{msg}}"
+            );
             pb.set_style(
-                ProgressStyle::with_template(
-                    "{prefix:<22.bold.cyan} [{bar:30.green/white}] {pos}/{len} ({percent}%) | {msg}",
-                )
-                .unwrap_or_else(|_| ProgressStyle::default_bar())
-                .progress_chars("━╸─"),
+                ProgressStyle::with_template(&template)
+                    .unwrap_or_else(|_| ProgressStyle::default_bar())
+                    .progress_chars("━╸─"),
             );
             pb
         } else {
             let pb = self.multi.add(ProgressBar::new_spinner());
+            let template =
+                format!("{{prefix:<{prefix_w}.bold.cyan}} {{spinner.green}} {{pos}} segs {{msg}}");
             pb.set_style(
-                ProgressStyle::with_template(
-                    "{prefix:<22.bold.cyan} {spinner.green} {pos} segs | {msg}",
-                )
-                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
+                ProgressStyle::with_template(&template)
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner()),
             );
             pb.enable_steady_tick(Duration::from_millis(120));
             pb
         };
 
-        bar.set_prefix(label.to_string());
-        bar.set_message("0 B | 0 B/s");
+        bar.set_prefix(clean_label);
+        bar.set_message(if is_narrow {
+            "0 B".to_string()
+        } else {
+            "0 B | 0 B/s".to_string()
+        });
 
         TrackProgress {
             bar,
             track_bytes: Arc::new(AtomicU64::new(0)),
             global_bytes: Arc::clone(&self.total_bytes),
             started_at: Instant::now(),
+            is_narrow,
         }
     }
 
@@ -77,6 +88,7 @@ pub struct TrackProgress {
     track_bytes: Arc<AtomicU64>,
     global_bytes: Arc<AtomicU64>,
     started_at: Instant,
+    is_narrow: bool,
 }
 
 impl TrackProgress {
@@ -92,11 +104,19 @@ impl TrackProgress {
         let speed = (track_total as f64 / elapsed) as u64;
 
         self.bar.inc(1);
-        self.bar.set_message(format!(
-            "{} | {}/s",
-            format_bytes(track_total),
-            format_bytes(speed)
-        ));
+        if self.is_narrow {
+            self.bar.set_message(format!(
+                "{} ({}/s)",
+                format_bytes(track_total),
+                format_bytes(speed)
+            ));
+        } else {
+            self.bar.set_message(format!(
+                "{} | {}/s",
+                format_bytes(track_total),
+                format_bytes(speed)
+            ));
+        }
     }
 
     pub fn finish(&self, status: &str) {
@@ -104,4 +124,14 @@ impl TrackProgress {
         self.bar
             .finish_with_message(format!("{} | {}", format_bytes(total), status));
     }
+}
+
+fn truncate_label(label: &str, max_chars: usize) -> String {
+    let count = label.chars().count();
+    if count <= max_chars {
+        return label.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let truncated: String = label.chars().take(keep).collect();
+    format!("{truncated}…")
 }

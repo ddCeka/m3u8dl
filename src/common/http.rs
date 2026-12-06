@@ -123,9 +123,9 @@ impl HttpClient {
     }
 }
 
-#[allow(deprecated)]
 fn build_webpki_tls_config() -> rustls::ClientConfig {
     INSTALL_CRYPTO_PROVIDER.call_once(|| {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 
