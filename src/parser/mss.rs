@@ -232,11 +232,11 @@ pub fn parse_ism(
     }
 
     let mut specs = Vec::new();
-    for (stream_idx, si) in stream_indices.into_iter().enumerate() {
+    for si in stream_indices {
         let media_type = map_stream_type(&si.stream_type);
         let time_scale = si.time_scale.unwrap_or(root_time_scale).max(1);
-        // Smooth Streaming track IDs start at 1 (1 = video, 2 = audio) matching fragment tfhd/trun track_IDs.
-        let track_id = (stream_idx as u32) + 1;
+        // Each downloaded track is a standalone single-track fMP4; Smooth Streaming fragments use track_ID = 1.
+        let track_id = 1;
 
         let levels = if si.quality_levels.is_empty() {
             vec![QualityLevel::default()]
@@ -531,22 +531,31 @@ fn build_mss_init_segment(
 }
 
 fn build_avc1_sample_entry(ql: &QualityLevel) -> Option<Vec<u8>> {
-    let private_hex = ql.codec_private_data.as_deref()?;
-    let raw = hex::decode(private_hex.trim()).ok()?;
+    let private_hex = ql.codec_private_data.as_deref()?.trim();
+    let raw = hex::decode(private_hex).ok()?;
     let (sps, pps) = split_annexb_sps_pps(&raw)?;
 
+    let profile_idc = *sps.get(1).unwrap_or(&0x64);
     let mut avcc_payload = Vec::new();
-    avcc_payload.push(1); // configurationVersion
-    avcc_payload.push(*sps.get(1).unwrap_or(&0x64)); // AVCProfileIndication
-    avcc_payload.push(*sps.get(2).unwrap_or(&0x00)); // profile_compatibility
-    avcc_payload.push(*sps.get(3).unwrap_or(&0x1F)); // AVCLevelIndication
-    avcc_payload.push(0xFF); // 4-byte NALU lengthSizeMinusOne (3 | 0xFC)
-    avcc_payload.push(0xE1); // numOfSequenceParameterSets = 1 (1 | 0xE0)
+    avcc_payload.push(1);
+    avcc_payload.push(profile_idc);
+    avcc_payload.push(*sps.get(2).unwrap_or(&0x00));
+    avcc_payload.push(*sps.get(3).unwrap_or(&0x1F));
+    avcc_payload.push(0xFF);
+    avcc_payload.push(0xE1);
     avcc_payload.extend_from_slice(&(sps.len() as u16).to_be_bytes());
     avcc_payload.extend_from_slice(&sps);
-    avcc_payload.push(1); // numOfPictureParameterSets = 1
+    avcc_payload.push(1);
     avcc_payload.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     avcc_payload.extend_from_slice(&pps);
+
+    if matches!(profile_idc, 100 | 110 | 122 | 244) {
+        avcc_payload.push(0xFD);
+        avcc_payload.push(0xF8);
+        avcc_payload.push(0xF8);
+        avcc_payload.push(0x00);
+    }
+
     let avcc = mp4_box(b"avcC", &avcc_payload);
 
     let width = ql.max_width.unwrap_or(1280) as u16;
@@ -575,7 +584,7 @@ fn split_annexb_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut i = 0;
     let mut start = None;
 
-    while i + 3 < data.len() {
+    while i < data.len() {
         let sc_len = if data[i..].starts_with(&[0, 0, 0, 1]) {
             4
         } else if data[i..].starts_with(&[0, 0, 1]) {
@@ -602,37 +611,18 @@ fn split_annexb_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         }
     }
 
-    let sps = nalus.iter().find(|n| (n[0] & 0x1F) == 7)?.clone();
-    let pps = nalus.iter().find(|n| (n[0] & 0x1F) == 8)?.clone();
+    let sps = nalus
+        .iter()
+        .find(|n| !n.is_empty() && (n[0] & 0x1F) == 7)?
+        .clone();
+    let pps = nalus
+        .iter()
+        .find(|n| !n.is_empty() && (n[0] & 0x1F) == 8)?
+        .clone();
     Some((sps, pps))
 }
 
 fn build_mp4a_sample_entry(ql: &QualityLevel) -> Option<Vec<u8>> {
-    let asc_hex = ql.codec_private_data.as_deref().unwrap_or("1210");
-    let asc = hex::decode(asc_hex.trim()).ok()?;
-    let bitrate = ql.bitrate.unwrap_or(128_000) as u32;
-
-    // Build ES_Descriptor (tag 0x03) -> DecoderConfigDescriptor (0x04) -> DecoderSpecificInfo (0x05).
-    let mut dec_spec = vec![0x05, asc.len() as u8];
-    dec_spec.extend_from_slice(&asc);
-
-    let mut dec_cfg = vec![0x04, (13 + dec_spec.len()) as u8];
-    dec_cfg.push(0x40); // Audio ISO/IEC 14496-3 (AAC)
-    dec_cfg.push(0x15); // streamType = AudioStream (5 << 2 | 1)
-    dec_cfg.extend_from_slice(&[0x00, 0x00, 0x00]); // bufferSizeDB
-    dec_cfg.extend_from_slice(&bitrate.to_be_bytes()); // maxBitrate
-    dec_cfg.extend_from_slice(&bitrate.to_be_bytes()); // avgBitrate
-    dec_cfg.extend_from_slice(&dec_spec);
-
-    let sl_cfg = [0x06, 0x01, 0x02];
-    let mut es_desc = vec![0x03, (3 + dec_cfg.len() + sl_cfg.len()) as u8];
-    es_desc.extend_from_slice(&1u16.to_be_bytes()); // ES_ID
-    es_desc.push(0x00); // streamDependenceFlag = 0
-    es_desc.extend_from_slice(&dec_cfg);
-    es_desc.extend_from_slice(&sl_cfg);
-
-    let esds = mp4_full_box(b"esds", 0, 0, &es_desc);
-
     let channels = ql
         .channels
         .as_deref()
@@ -640,18 +630,75 @@ fn build_mp4a_sample_entry(ql: &QualityLevel) -> Option<Vec<u8>> {
         .unwrap_or(2);
     let sample_rate = ql.sampling_rate.unwrap_or(44_100);
 
+    let asc = match ql
+        .codec_private_data
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hex_str) => hex::decode(hex_str).ok()?,
+        None => synthesize_aac_lc_asc(sample_rate, channels),
+    };
+
+    let bitrate = ql.bitrate.unwrap_or(128_000) as u32;
+
+    // Build ES_Descriptor (tag 0x03) -> DecoderConfigDescriptor (0x04) -> DecoderSpecificInfo (0x05).
+    let mut dec_spec = vec![0x05, asc.len() as u8];
+    dec_spec.extend_from_slice(&asc);
+
+    let mut dec_cfg = vec![0x04, (13 + dec_spec.len()) as u8];
+    dec_cfg.push(0x40);
+    dec_cfg.push(0x15);
+    dec_cfg.extend_from_slice(&[0x00, 0x00, 0x00]);
+    dec_cfg.extend_from_slice(&bitrate.to_be_bytes());
+    dec_cfg.extend_from_slice(&bitrate.to_be_bytes());
+    dec_cfg.extend_from_slice(&dec_spec);
+
+    let sl_cfg = [0x06, 0x01, 0x02];
+    let mut es_desc = vec![0x03, (3 + dec_cfg.len() + sl_cfg.len()) as u8];
+    es_desc.extend_from_slice(&1u16.to_be_bytes());
+    es_desc.push(0x00);
+    es_desc.extend_from_slice(&dec_cfg);
+    es_desc.extend_from_slice(&sl_cfg);
+
+    let esds = mp4_full_box(b"esds", 0, 0, &es_desc);
+
     let mut mp4a_payload = Vec::new();
-    mp4a_payload.extend_from_slice(&[0u8; 6]); // reserved
-    mp4a_payload.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    mp4a_payload.extend_from_slice(&[0u8; 8]); // reserved
+    mp4a_payload.extend_from_slice(&[0u8; 6]);
+    mp4a_payload.extend_from_slice(&1u16.to_be_bytes());
+    mp4a_payload.extend_from_slice(&[0u8; 8]);
     mp4a_payload.extend_from_slice(&channels.to_be_bytes());
-    mp4a_payload.extend_from_slice(&16u16.to_be_bytes()); // samplesize = 16
-    mp4a_payload.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
-    mp4a_payload.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    mp4a_payload.extend_from_slice(&16u16.to_be_bytes());
+    mp4a_payload.extend_from_slice(&0u16.to_be_bytes());
+    mp4a_payload.extend_from_slice(&0u16.to_be_bytes());
     mp4a_payload.extend_from_slice(&(sample_rate << 16).to_be_bytes());
     mp4a_payload.extend_from_slice(&esds);
 
     Some(mp4_box(b"mp4a", &mp4a_payload))
+}
+
+fn synthesize_aac_lc_asc(sample_rate: u32, channels: u16) -> Vec<u8> {
+    let freq_idx: u8 = match sample_rate {
+        96_000 => 0,
+        88_200 => 1,
+        64_000 => 2,
+        48_000 => 3,
+        44_100 => 4,
+        32_000 => 5,
+        24_000 => 6,
+        22_050 => 7,
+        16_000 => 8,
+        12_000 => 9,
+        11_025 => 10,
+        8_000 => 11,
+        7_350 => 12,
+        _ => 4,
+    };
+    let audio_object_type: u8 = 2; // AAC-LC
+    let chan_cfg = (channels as u8) & 0x0F;
+    let b0 = (audio_object_type << 3) | (freq_idx >> 1);
+    let b1 = ((freq_idx & 0x01) << 7) | (chan_cfg << 3);
+    vec![b0, b1]
 }
 
 fn parse_stream_index_attrs(e: &BytesStart<'_>) -> StreamIndex {
