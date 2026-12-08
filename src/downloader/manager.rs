@@ -263,7 +263,14 @@ impl DownloadManager {
 
         let mut out = File::create(merged_path).await?;
         if let Some(init) = init_bytes {
-            out.write_all(init).await?;
+            let mut init_buf = init.to_vec();
+            if let Some((_, first_seg_path)) = ordered_files.first()
+                && let Ok(first_chunk) = fs::read(first_seg_path).await
+                && let Some(actual_track_id) = extract_tfhd_track_id(&first_chunk)
+            {
+                patch_init_track_id(&mut init_buf, actual_track_id);
+            }
+            out.write_all(&init_buf).await?;
         }
         for (_, seg_path) in ordered_files {
             let chunk = fs::read(&seg_path).await?;
@@ -283,9 +290,7 @@ impl DownloadManager {
         bar: &TrackProgress,
     ) -> Result<()> {
         let mut out = File::create(merged_path).await?;
-        if let Some(init) = init_bytes {
-            out.write_all(init).await?;
-        }
+        let mut pending_init = init_bytes.map(|b| b.to_vec());
 
         let mut seen_urls: HashSet<String> = HashSet::new();
         let started = Instant::now();
@@ -315,6 +320,12 @@ impl DownloadManager {
                 }
                 match self.fetch_and_decrypt(&seg).await {
                     Ok(data) => {
+                        if let Some(mut init_buf) = pending_init.take() {
+                            if let Some(actual_track_id) = extract_tfhd_track_id(&data) {
+                                patch_init_track_id(&mut init_buf, actual_track_id);
+                            }
+                            out.write_all(&init_buf).await?;
+                        }
                         let seg_path = track_dir.join(format!("live_{:08}.seg", seg_counter));
                         let _ = fs::write(&seg_path, &data).await;
                         out.write_all(&data).await?;
@@ -361,6 +372,80 @@ impl DownloadManager {
         }
         decrypt_segment(&raw, &seg.encrypt_info, seg.index)
     }
+}
+
+fn extract_tfhd_track_id(fragment: &[u8]) -> Option<u32> {
+    let mut pos = 0;
+    while pos + 8 <= fragment.len() {
+        let size = u32::from_be_bytes(fragment[pos..pos + 4].try_into().ok()?) as usize;
+        let box_type = &fragment[pos + 4..pos + 8];
+        if size < 8 || pos + size > fragment.len() {
+            break;
+        }
+        if box_type == b"moof" {
+            let mut mpos = pos + 8;
+            let mend = pos + size;
+            while mpos + 8 <= mend {
+                let msize = u32::from_be_bytes(fragment[mpos..mpos + 4].try_into().ok()?) as usize;
+                let mtype = &fragment[mpos + 4..mpos + 8];
+                if msize < 8 || mpos + msize > mend {
+                    break;
+                }
+                if mtype == b"traf" {
+                    let mut tpos = mpos + 8;
+                    let tend = mpos + msize;
+                    while tpos + 8 <= tend {
+                        let tsize =
+                            u32::from_be_bytes(fragment[tpos..tpos + 4].try_into().ok()?) as usize;
+                        let ttype = &fragment[tpos + 4..tpos + 8];
+                        if tsize < 8 || tpos + tsize > tend {
+                            break;
+                        }
+                        if ttype == b"tfhd" && tpos + 16 <= tend {
+                            return Some(u32::from_be_bytes(
+                                fragment[tpos + 12..tpos + 16].try_into().ok()?,
+                            ));
+                        }
+                        tpos += tsize;
+                    }
+                }
+                mpos += msize;
+            }
+        }
+        pos += size;
+    }
+    None
+}
+
+fn patch_init_track_id(init: &mut [u8], track_id: u32) {
+    fn walk(buf: &mut [u8], track_id: u32) {
+        let mut pos = 0;
+        while pos + 8 <= buf.len() {
+            let size = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            if size < 8 || pos + size > buf.len() {
+                break;
+            }
+            let box_type = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            match &box_type {
+                b"moov" | b"trak" | b"mvex" => {
+                    walk(&mut buf[pos + 8..pos + size], track_id);
+                }
+                b"mvhd" if pos + 108 <= buf.len() => {
+                    let next_id = track_id.saturating_add(1);
+                    buf[pos + 104..pos + 108].copy_from_slice(&next_id.to_be_bytes());
+                }
+                b"tkhd" if pos + 24 <= buf.len() => {
+                    buf[pos + 20..pos + 24].copy_from_slice(&track_id.to_be_bytes());
+                }
+                b"trex" if pos + 16 <= buf.len() => {
+                    buf[pos + 12..pos + 16].copy_from_slice(&track_id.to_be_bytes());
+                }
+                _ => {}
+            }
+            pos += size;
+        }
+    }
+    walk(init, track_id);
 }
 
 fn format_track_label(spec: &StreamSpec, idx: usize) -> String {
