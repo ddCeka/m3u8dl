@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use console::Term;
 use m3u8dl::common::crypto::parse_hex_bytes;
-use m3u8dl::common::entity::{EncryptMethod, MediaType, StreamSpec};
+use m3u8dl::common::entity::{MediaType, StreamSpec};
 use m3u8dl::common::http::{HttpClient, HttpConfig};
 use m3u8dl::common::util::{
     format_bytes, format_duration, infer_save_name, parse_iso8601_duration, sanitize_file_name,
@@ -266,30 +266,56 @@ async fn main() -> Result<()> {
         .download_tracks(extractor.as_ref(), &mut selected)
         .await?;
 
-    let needs_cenc_decrypt = selected.iter().any(|s| {
-        s.playlist
-            .as_ref()
-            .and_then(|p| p.media_parts.first())
-            .and_then(|mp| mp.media_segments.first())
-            .is_some_and(|seg| {
-                matches!(
-                    seg.encrypt_info.method,
-                    EncryptMethod::Cenc | EncryptMethod::SampleAes | EncryptMethod::SampleAesCtr
-                )
-            })
-    });
+    let needs_external_decryption = downloaded
+        .iter()
+        .any(|output| output.needs_external_decryption);
 
-    if needs_cenc_decrypt && !cli.key.is_empty() {
+    if needs_external_decryption {
+        if cli.key.is_empty() {
+            anyhow::bail!(
+                "Selected track(s) require CENC or SAMPLE-AES decryption, but no --key was supplied"
+            );
+        }
+
+        for key in &cli.key {
+            if let Some((kid, key_hex)) = key.split_once(':') {
+                if kid.is_empty()
+                    || parse_hex_bytes(kid).is_err()
+                    || key_hex.is_empty()
+                    || parse_hex_bytes(key_hex).is_err()
+                {
+                    anyhow::bail!("Invalid KID:KEY decryption key: {key}");
+                }
+            } else if parse_hex_bytes(key).is_err() {
+                anyhow::bail!("Invalid hex decryption key: {key}");
+            }
+        }
+
         let decrypt_opts = DecryptOptions {
             engine: cli.decryption_engine.into(),
             binary_path: cli.decryption_binary_path.clone(),
             keys: cli.key.clone(),
         };
         for out in &mut downloaded {
+            if !out.needs_external_decryption {
+                continue;
+            }
+
             let dec_path = out.file_path.with_extension("dec.mp4");
             tracing::info!("Decrypting track #{}...", out.index);
-            decrypt_track(&out.file_path, &dec_path, &decrypt_opts).await?;
-            tokio::fs::rename(&dec_path, &out.file_path).await?;
+            if let Err(error) = decrypt_track(&out.file_path, &dec_path, &decrypt_opts).await {
+                tracing::error!(
+                    "Failed to decrypt track #{} ({}): {error}",
+                    out.index,
+                    out.file_path.display()
+                );
+                return Err(error.into());
+            }
+
+            if let Err(error) = tokio::fs::rename(&dec_path, &out.file_path).await {
+                tracing::error!("Failed to replace decrypted track #{}: {error}", out.index);
+                return Err(error.into());
+            }
         }
     }
 

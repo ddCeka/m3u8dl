@@ -127,6 +127,7 @@ pub struct StreamSpec {
 pub struct OutputFile {
     pub index: usize,
     pub file_path: PathBuf,
+    pub needs_external_decryption: bool,
     pub lang_code: Option<String>,
     pub description: Option<String>,
     pub mediainfos: Vec<MediaInfo>,

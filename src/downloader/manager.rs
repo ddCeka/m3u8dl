@@ -1,5 +1,5 @@
 use crate::common::crypto::decrypt_segment;
-use crate::common::entity::{MediaSegment, OutputFile, StreamSpec};
+use crate::common::entity::{EncryptMethod, MediaSegment, OutputFile, StreamSpec};
 use crate::common::http::HttpClient;
 use crate::common::util::sanitize_file_name;
 use crate::downloader::progress::{DownloadProgress, TrackProgress};
@@ -205,6 +205,18 @@ impl DownloadManager {
         Ok(OutputFile {
             index: track_idx,
             file_path: merged_path,
+            needs_external_decryption: playlist
+                .media_parts
+                .iter()
+                .flat_map(|part| part.media_segments.iter())
+                .any(|segment| {
+                    matches!(
+                        segment.encrypt_info.method,
+                        EncryptMethod::Cenc
+                            | EncryptMethod::SampleAes
+                            | EncryptMethod::SampleAesCtr
+                    )
+                }),
             lang_code: spec.language.clone(),
             description: spec.name.clone(),
             mediainfos: Vec::new(),
