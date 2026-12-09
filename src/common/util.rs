@@ -1,4 +1,5 @@
 use crate::error::{M3u8dlError, Result};
+use jiff::ZonedDateTime;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -89,7 +90,7 @@ pub fn infer_save_name(input_url: &str) -> String {
         }
     }
 
-    let now = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let now = ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
     format!("m3u8dl_{now}")
 }
 
