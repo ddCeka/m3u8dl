@@ -1,5 +1,4 @@
 use crate::error::{M3u8dlError, Result};
-use jiff::ZonedDateTime;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -62,6 +61,32 @@ pub fn combine_url(base_url: &str, relative_url: &str) -> Result<String> {
     Ok(joined.to_string())
 }
 
+fn utc_timestamp_compact() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+
+    // Civil date from Unix days (Howard Hinnant's algorithm)
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}{month:02}{day:02}_{hour:02}{min:02}{sec:02}")
+}
+
 pub fn infer_save_name(input_url: &str) -> String {
     if let Ok(parsed) = Url::parse(input_url)
         && let Some(segments) = parsed.path_segments()
@@ -90,8 +115,7 @@ pub fn infer_save_name(input_url: &str) -> String {
         }
     }
 
-    let now = ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
-    format!("m3u8dl_{now}")
+    format!("m3u8dl_{}", utc_timestamp_compact())
 }
 
 pub fn format_bytes(bytes: u64) -> String {
