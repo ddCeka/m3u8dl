@@ -6,7 +6,7 @@ use crate::downloader::progress::{DownloadProgress, TrackProgress};
 use crate::error::{M3u8dlError, Result};
 use crate::parser::extractor::StreamExtractor;
 use base64::Engine;
-use futures::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

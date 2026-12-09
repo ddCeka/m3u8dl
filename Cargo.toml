@@ -9,14 +9,29 @@ name = "m3u8dl"
 path = "src/main.rs"
 
 [dependencies]
-# Async Runtime & Concurrency
-tokio = { version = "1", features = ["full"] }
-futures = "0.3"
-tokio-util = "0.7"
+tokio = { version = "1", default-features = false, features = [
+    "rt-multi-thread",
+    "macros",
+    "fs",
+    "io-util",
+    "net",
+    "process",
+    "signal",
+    "sync",
+    "time",
+] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 async-trait = "0.1"
-
-# CLI & Config
-clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap = { version = "4", default-features = false, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+    "env",
+    "wrap_help",
+] }
 shell-words = "1.1"
 
 # HTTP Client (uses bundled webpki roots to avoid Android/Termux platform-verifier JNI crashes)
@@ -24,21 +39,19 @@ reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
     "cookies",
     "gzip",
-    "brotli",
-    "zstd",
     "stream",
     "socks",
 ] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "0.26"
+webpki-roots = "1"
 url = "2.5"
 
 # Parsing (MPD/ISM XML, M3U8, JSON, Regex)
-quick-xml = { version = "0.41", features = ["serialize"] }
+quick-xml = "0.41"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-regex = "1"
-base64 = "0.22"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case"] }
+base64 = "0.23"
 hex = "0.4"
 
 # Cryptography (HLS AES-128/256 CBC & ECB decryption)
@@ -46,18 +59,13 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 ecb = { version = "0.1", features = ["alloc"] }
 
-# Terminal UI & Logging
 indicatif = "0.18"
-console = "0.15"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-
-# Error Handling & Filesystem Utilities
+console = "0.16"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
 thiserror = "2"
 anyhow = "1"
-sha2 = "0.10"
-which = "7"
-jiff = "1"
+jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
 
 [dev-dependencies]
 tempfile = "3"

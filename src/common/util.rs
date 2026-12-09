@@ -1,6 +1,6 @@
 use crate::error::{M3u8dlError, Result};
 use jiff::ZonedDateTime;
-use sha2::{Digest, Sha256};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -31,9 +31,9 @@ pub fn truncate_file_name(name: &str, max_bytes: usize) -> String {
         return name.to_string();
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(name.as_bytes());
-    let hash_hex = hex::encode(hasher.finalize());
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let hash_hex = format!("{:016x}", hasher.finish());
     let suffix = format!("_{}", &hash_hex[..8]);
 
     let budget = max_bytes.saturating_sub(suffix.len());
@@ -135,20 +135,31 @@ pub fn find_binary(custom_path: Option<&Path>, tool_name: &str) -> Result<PathBu
         });
     }
 
+    let bin_name = if cfg!(windows) {
+        format!("{tool_name}.exe")
+    } else {
+        tool_name.to_string()
+    };
+
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
     {
-        let candidate = exe_dir.join(if cfg!(windows) {
-            format!("{tool_name}.exe")
-        } else {
-            tool_name.to_string()
-        });
+        let candidate = exe_dir.join(&bin_name);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
 
-    which::which(tool_name).map_err(|_| M3u8dlError::ExternalTool {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(&bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(M3u8dlError::ExternalTool {
         tool: tool_name.to_string(),
         message: format!("'{tool_name}' not found in executable directory or system PATH"),
     })
