@@ -11,12 +11,11 @@ use m3u8dl::downloader::manager::{DownloadConfig, DownloadManager};
 use m3u8dl::muxer::decryptor::{DecryptEngine, DecryptOptions, decrypt_track};
 use m3u8dl::muxer::ffmpeg::{MuxFormat, MuxOptions, mux_tracks};
 use m3u8dl::parser::extractor::{ExtractorOptions, StreamDispatcher};
-use regex::Regex;
+use regex_lite::Regex;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliDecryptEngine {
@@ -179,15 +178,43 @@ struct Cli {
     live_record_limit: Option<String>,
 }
 
+struct SimpleLogger;
+
+impl log::Log for SimpleLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            let level = match record.level() {
+                log::Level::Error => console::style("ERROR").red().bold(),
+                log::Level::Warn => console::style("WARN ").yellow().bold(),
+                log::Level::Info => console::style("INFO ").green(),
+                log::Level::Debug => console::style("DEBUG").blue(),
+                log::Level::Trace => console::style("TRACE").dim(),
+            };
+            eprintln!("[{level}] {}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: SimpleLogger = SimpleLogger;
+
+fn init_logger() {
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<log::LevelFilter>().ok())
+        .unwrap_or(log::LevelFilter::Info);
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(level);
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .without_time()
-        .with_target(false)
-        .init();
+    init_logger();
 
     let expanded_args = expand_config_and_arg_files(std::env::args().collect())?;
     let cli = Cli::parse_from(expanded_args);
@@ -196,7 +223,7 @@ async fn main() -> Result<()> {
     let cancel_signal = cancel.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            tracing::warn!("Ctrl+C received, stopping downloads...");
+            log::warn!("Ctrl+C received, stopping downloads...");
             cancel_signal.cancel();
         }
     });
@@ -226,7 +253,7 @@ async fn main() -> Result<()> {
         ad_keywords: cli.ad_keyword.clone(),
     };
 
-    tracing::info!("Extracting manifest: {}", cli.input);
+    log::info!("Extracting manifest: {}", cli.input);
     let dispatcher = StreamDispatcher::new(http.clone(), extractor_opts);
     let (extractor, _ctx, mut streams) = dispatcher.extract(&cli.input, headers).await?;
 
@@ -234,7 +261,7 @@ async fn main() -> Result<()> {
 
     let mut selected = select_streams(&cli, &mut streams)?;
     if selected.is_empty() {
-        tracing::warn!("No streams selected. Exiting.");
+        log::warn!("No streams selected. Exiting.");
         return Ok(());
     }
 
@@ -302,9 +329,9 @@ async fn main() -> Result<()> {
             }
 
             let dec_path = out.file_path.with_extension("dec.mp4");
-            tracing::info!("Decrypting track #{}...", out.index);
+            log::info!("Decrypting track #{}...", out.index);
             if let Err(error) = decrypt_track(&out.file_path, &dec_path, &decrypt_opts).await {
-                tracing::error!(
+                log::error!(
                     "Failed to decrypt track #{} ({}): {error}",
                     out.index,
                     out.file_path.display()
@@ -313,7 +340,7 @@ async fn main() -> Result<()> {
             }
 
             if let Err(error) = tokio::fs::rename(&dec_path, &out.file_path).await {
-                tracing::error!("Failed to replace decrypted track #{}: {error}", out.index);
+                log::error!("Failed to replace decrypted track #{}: {error}", out.index);
                 return Err(error.into());
             }
         }
@@ -338,7 +365,7 @@ async fn main() -> Result<()> {
             let tag = track_file_suffix(spec, out.index, downloaded.len());
             let dest = cli.save_dir.join(format!("{save_name}{tag}.{ext}"));
             tokio::fs::copy(&out.file_path, &dest).await?;
-            tracing::info!("Saved: {}", dest.display());
+            log::info!("Saved: {}", dest.display());
         }
     } else if downloaded.len() == 1 {
         let ext = downloaded[0]
@@ -348,12 +375,12 @@ async fn main() -> Result<()> {
             .unwrap_or(mux_format.extension());
         let dest = cli.save_dir.join(format!("{save_name}.{ext}"));
         tokio::fs::copy(&downloaded[0].file_path, &dest).await?;
-        tracing::info!("Saved: {}", dest.display());
+        log::info!("Saved: {}", dest.display());
     } else {
         let final_output = cli
             .save_dir
             .join(format!("{save_name}.{}", mux_format.extension()));
-        tracing::info!(
+        log::info!(
             "Muxing {} tracks -> {}",
             downloaded.len(),
             final_output.display()
@@ -370,7 +397,7 @@ async fn main() -> Result<()> {
             },
         )
         .await?;
-        tracing::info!("Done: {}", final_output.display());
+        log::info!("Done: {}", final_output.display());
     }
 
     if cli.del_after_done && tmp_dir.exists() {

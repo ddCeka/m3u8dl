@@ -266,7 +266,7 @@ impl DownloadManager {
             match res {
                 Ok(pair) => ordered_files.push(pair),
                 Err(e) if self.config.skip_merge_error => {
-                    tracing::warn!("Skipping failed segment: {e}");
+                    log::warn!("Skipping failed segment: {e}");
                 }
                 Err(e) => return Err(e),
             }
@@ -345,7 +345,7 @@ impl DownloadManager {
                         seg_counter += 1;
                     }
                     Err(e) => {
-                        tracing::warn!("Live segment {} failed: {e}", seg.index);
+                        log::warn!("Live segment {} failed: {e}", seg.index);
                     }
                 }
             }

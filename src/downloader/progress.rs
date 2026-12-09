@@ -1,5 +1,4 @@
 use crate::common::util::format_bytes;
-use console::Term;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +27,7 @@ impl DownloadProgress {
     }
 
     pub fn add_track_bar(&self, label: &str, total_segments: u64) -> TrackProgress {
-        let cols = Term::stdout().size().1 as usize;
+        let cols = console::Term::stdout().size().1 as usize;
         let is_narrow = cols > 0 && cols < 80;
         let (prefix_w, bar_w) = if is_narrow { (16, 12) } else { (22, 28) };
         let clean_label = truncate_label(label, prefix_w);

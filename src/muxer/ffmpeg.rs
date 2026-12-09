@@ -1,7 +1,7 @@
 use crate::common::entity::{MediaInfo, MediaType, OutputFile};
 use crate::common::util::find_binary;
 use crate::error::{M3u8dlError, Result};
-use regex::Regex;
+use regex_lite::Regex;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
