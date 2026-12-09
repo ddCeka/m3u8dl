@@ -7,9 +7,9 @@ use crate::common::util::{combine_url, parse_iso8601_duration};
 use crate::error::{M3u8dlError, Result};
 use crate::parser::extractor::{ExtractorOptions, StreamExtractor};
 use async_trait::async_trait;
-use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
+use quick_xml::{Reader, XmlVersion};
 
 pub struct DashExtractor {
     http: HttpClient,
@@ -214,6 +214,7 @@ pub fn parse_mpd(
     let mut active_list: Option<SegmentList> = None;
     let mut active_base: Option<SegmentBase> = None;
     let mut in_base_url = false;
+    let mut base_url_buf = String::new();
     let mut scope_stack: Vec<Scope> = Vec::new();
 
     let mut specs: Vec<StreamSpec> = Vec::new();
@@ -275,6 +276,7 @@ pub fn parse_mpd(
                     }
                     "BaseURL" => {
                         in_base_url = true;
+                        base_url_buf.clear();
                     }
                     "ContentProtection" => {
                         apply_content_protection(
@@ -466,18 +468,18 @@ pub fn parse_mpd(
             }
             Ok(Event::Text(ref e)) => {
                 if in_base_url {
-                    if let Ok(text) = e.unescape() {
-                        let url_text = text.trim().to_string();
-                        if !url_text.is_empty() {
-                            current_level_mut(
-                                &scope_stack,
-                                &mut mpd_level,
-                                &mut current_period,
-                                &mut current_adaptation,
-                                &mut current_rep,
-                            )
-                            .base_urls
-                            .push(url_text);
+                    if let Ok(text) = e.xml_content(XmlVersion::Implicit1_0) {
+                        base_url_buf.push_str(&text);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if in_base_url {
+                    if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        base_url_buf.push(ch);
+                    } else if let Ok(s) = std::str::from_utf8(e) {
+                        if let Some(resolved) = quick_xml::escape::resolve_xml_entity(s) {
+                            base_url_buf.push_str(resolved);
                         }
                     }
                 }
@@ -486,7 +488,22 @@ pub fn parse_mpd(
                 let tag = local_name(e.name());
                 match tag.as_str() {
                     "BaseURL" => {
-                        in_base_url = false;
+                        if in_base_url {
+                            let url_text = base_url_buf.trim().to_string();
+                            if !url_text.is_empty() {
+                                current_level_mut(
+                                    &scope_stack,
+                                    &mut mpd_level,
+                                    &mut current_period,
+                                    &mut current_adaptation,
+                                    &mut current_rep,
+                                )
+                                .base_urls
+                                .push(url_text);
+                            }
+                            base_url_buf.clear();
+                            in_base_url = false;
+                        }
                     }
                     "SegmentTemplate" => {
                         if let Some(tpl) = active_template.take() {
@@ -1039,7 +1056,10 @@ fn attr_str(e: &BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         let k = std::str::from_utf8(attr.key.as_ref()).ok()?;
         if k == key || k.rsplit(':').next() == Some(key) {
-            return attr.unescape_value().ok().map(|v| v.into_owned());
+            return attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned());
         }
     }
     None

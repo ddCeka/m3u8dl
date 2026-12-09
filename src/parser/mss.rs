@@ -8,9 +8,9 @@ use crate::error::{M3u8dlError, Result};
 use crate::parser::extractor::{ExtractorOptions, StreamExtractor};
 use async_trait::async_trait;
 use base64::Engine;
-use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
+use quick_xml::{Reader, XmlVersion};
 use std::collections::HashMap;
 
 pub struct MssExtractor {
@@ -195,7 +195,7 @@ pub fn parse_ism(
                 if in_protection_header
                     && protection_system_id.contains("9a04f079-9840-4286-ab92-e65be0885f95")
                 {
-                    if let Ok(b64) = e.unescape() {
+                    if let Ok(b64) = e.xml_content(XmlVersion::Implicit1_0) {
                         if let Some(kid) = extract_playready_kid(b64.trim()) {
                             default_kid = Some(kid);
                         }
@@ -831,7 +831,10 @@ fn attr_str(e: &BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         let k = std::str::from_utf8(attr.key.as_ref()).ok()?;
         if k == key || k.rsplit(':').next() == Some(key) {
-            return attr.unescape_value().ok().map(|v| v.into_owned());
+            return attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned());
         }
     }
     None
