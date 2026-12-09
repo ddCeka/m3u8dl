@@ -212,6 +212,10 @@ Build an optimized release:
 cargo build --release
 ```
 
+Test urls
+
+- [Example](example-url.md)
+
 ## License
 
 [MIT License](LICENSE).
