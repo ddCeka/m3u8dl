@@ -468,19 +468,16 @@ pub fn parse_mpd(
             }
             Ok(Event::Text(ref e)) => {
                 if in_base_url {
-                    if let Ok(text) = e.xml_content(XmlVersion::Implicit1_0) {
-                        base_url_buf.push_str(&text);
-                    }
+                    let text = e.xml_content(XmlVersion::Implicit1_0);
+                    base_url_buf.push_str(&text);
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
                 if in_base_url {
                     if let Ok(Some(ch)) = e.resolve_char_ref() {
                         base_url_buf.push(ch);
-                    } else if let Ok(s) = std::str::from_utf8(e) {
-                        if let Some(resolved) = quick_xml::escape::resolve_xml_entity(s) {
-                            base_url_buf.push_str(resolved);
-                        }
+                    } else if let Some(resolved) = quick_xml::escape::resolve_xml_entity(e.as_ref()) {
+                        base_url_buf.push_str(resolved);
                     }
                 }
             }
@@ -1048,13 +1045,13 @@ fn infer_dash_extension(
 }
 
 fn local_name(name: QName<'_>) -> String {
-    let s = std::str::from_utf8(name.as_ref()).unwrap_or("");
+    let s = name.as_ref();
     s.rsplit(':').next().unwrap_or(s).to_string()
 }
 
 fn attr_str(e: &BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
-        let k = std::str::from_utf8(attr.key.as_ref()).ok()?;
+        let k = attr.key.as_ref();
         if k == key || k.rsplit(':').next() == Some(key) {
             return attr
                 .normalized_value(XmlVersion::Implicit1_0)

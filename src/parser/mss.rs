@@ -195,10 +195,9 @@ pub fn parse_ism(
                 if in_protection_header
                     && protection_system_id.contains("9a04f079-9840-4286-ab92-e65be0885f95")
                 {
-                    if let Ok(b64) = e.xml_content(XmlVersion::Implicit1_0) {
-                        if let Some(kid) = extract_playready_kid(b64.trim()) {
-                            default_kid = Some(kid);
-                        }
+                    let b64 = e.xml_content(XmlVersion::Implicit1_0);
+                    if let Some(kid) = extract_playready_kid(b64.trim()) {
+                        default_kid = Some(kid);
                     }
                 }
             }
@@ -823,13 +822,13 @@ fn map_stream_type(stream_type: &str) -> Option<MediaType> {
 }
 
 fn local_name(name: QName<'_>) -> String {
-    let s = std::str::from_utf8(name.as_ref()).unwrap_or("");
+    let s = name.as_ref();
     s.rsplit(':').next().unwrap_or(s).to_string()
 }
 
 fn attr_str(e: &BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
-        let k = std::str::from_utf8(attr.key.as_ref()).ok()?;
+        let k = attr.key.as_ref();
         if k == key || k.rsplit(':').next() == Some(key) {
             return attr
                 .normalized_value(XmlVersion::Implicit1_0)
