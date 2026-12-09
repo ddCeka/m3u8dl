@@ -218,10 +218,9 @@ pub fn parse_mpd(
     let mut scope_stack: Vec<Scope> = Vec::new();
 
     let mut specs: Vec<StreamSpec> = Vec::new();
-    let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let tag = local_name(e.name());
                 match tag.as_str() {
@@ -476,7 +475,8 @@ pub fn parse_mpd(
                 if in_base_url {
                     if let Ok(Some(ch)) = e.resolve_char_ref() {
                         base_url_buf.push(ch);
-                    } else if let Some(resolved) = quick_xml::escape::resolve_xml_entity(e.as_ref()) {
+                    } else if let Some(resolved) = quick_xml::escape::resolve_xml_entity(e.as_ref())
+                    {
                         base_url_buf.push_str(resolved);
                     }
                 }
@@ -578,7 +578,6 @@ pub fn parse_mpd(
             Err(e) => return Err(M3u8dlError::Xml(e)),
             _ => {}
         }
-        buf.clear();
     }
 
     Ok(specs)
@@ -878,7 +877,7 @@ fn render_dash_template(
     time: u64,
 ) -> String {
     let mut out = template
-        .replace("$$", " ")
+        .replace("$$", " ")
         .replace("$RepresentationID$", rep_id)
         .replace("$Bandwidth$", &bandwidth.to_string())
         .replace("$Number$", &number.to_string())
@@ -886,7 +885,7 @@ fn render_dash_template(
 
     out = replace_formatted_token(&out, "$Number%", number);
     out = replace_formatted_token(&out, "$Time%", time);
-    out.replace(' ', "$")
+    out.replace(' ', "$")
 }
 
 /// Expands printf-style width specifiers such as `$Number%05d$` or `$Time%06d$`.

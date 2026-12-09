@@ -113,9 +113,8 @@ pub fn parse_ism(
     let mut in_protection_header = false;
     let mut protection_system_id = String::new();
 
-    let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let name = local_name(e.name());
                 match name.as_str() {
@@ -227,7 +226,6 @@ pub fn parse_ism(
             Err(e) => return Err(M3u8dlError::Xml(e)),
             _ => {}
         }
-        buf.clear();
     }
 
     let mut specs = Vec::new();
@@ -449,9 +447,9 @@ fn build_mss_init_segment(
     let mdhd = mp4_full_box(b"mdhd", 0, 0, &mdhd_payload);
 
     let (handler_type, handler_name) = if is_audio {
-        (b"soun", b"SoundHandler ".as_slice())
+        (b"soun", b"SoundHandler ".as_slice())
     } else {
-        (b"vide", b"VideoHandler ".as_slice())
+        (b"vide", b"VideoHandler ".as_slice())
     };
     let mut hdlr_payload = Vec::new();
     hdlr_payload.extend_from_slice(&0u32.to_be_bytes());
