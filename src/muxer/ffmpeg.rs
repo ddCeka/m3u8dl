@@ -163,18 +163,37 @@ pub async fn mux_tracks(tracks: &[OutputFile], options: &MuxOptions) -> Result<(
         }
     }
 
-    if options.apply_aac_bsf && options.format == MuxFormat::Mp4 {
-        cmd.arg("-bsf:a").arg("aac_adtstoasc");
-    }
+    let mut global_out_idx = 0usize;
+    let mut audio_out_idx = 0usize;
 
-    for (i, track) in tracks.iter().enumerate() {
-        if let Some(lang) = &track.lang_code {
-            cmd.arg(format!("-metadata:s:{i}"))
-                .arg(format!("language={lang}"));
-        }
-        if let Some(desc) = &track.description {
-            cmd.arg(format!("-metadata:s:{i}"))
-                .arg(format!("title={desc}"));
+    for track in tracks {
+        let infos = probe_media_info(options.ffmpeg_path.as_deref(), &track.file_path)
+            .await
+            .unwrap_or_default();
+
+        for info in &infos {
+            if info.media_type == Some(MediaType::Audio) {
+                let is_aac = info
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| f.to_ascii_lowercase().starts_with("aac"));
+
+                if options.apply_aac_bsf && options.format == MuxFormat::Mp4 && is_aac {
+                    cmd.arg(format!("-bsf:a:{audio_out_idx}"))
+                        .arg("aac_adtstoasc");
+                }
+                audio_out_idx += 1;
+            }
+
+            if let Some(lang) = &track.lang_code {
+                cmd.arg(format!("-metadata:s:{global_out_idx}"))
+                    .arg(format!("language={lang}"));
+            }
+            if let Some(desc) = &track.description {
+                cmd.arg(format!("-metadata:s:{global_out_idx}"))
+                    .arg(format!("title={desc}"));
+            }
+            global_out_idx += 1;
         }
     }
 
