@@ -1,6 +1,6 @@
 [package]
 name = "m3u8dl"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Cross-Platform stream downloader for MPD/M3U8/ISM written in Rust"
 license = "MIT"
