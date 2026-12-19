@@ -51,6 +51,12 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             artifact: m3u8dl-linux-x86_64-musl.tar.gz
+          - os: ubuntu-latest
+            target: aarch64-linux-android
+            artifact: m3u8dl-android-aarch64.tar.gz
+          - os: ubuntu-latest
+            target: armv7-linux-androideabi
+            artifact: m3u8dl-android-armv7.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: m3u8dl-windows-x86_64.zip
@@ -67,6 +73,26 @@ jobs:
       - name: Install musl tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Configure Android NDK
+        if: endsWith(matrix.target, 'android') || endsWith(matrix.target, 'androideabi')
+        shell: bash
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          case "${{ matrix.target }}" in
+            aarch64-linux-android)
+              CLANG="$TOOLCHAIN/aarch64-linux-android24-clang"
+              echo "CC_aarch64_linux_android=$CLANG" >> $GITHUB_ENV
+              echo "AR_aarch64_linux_android=$TOOLCHAIN/llvm-ar" >> $GITHUB_ENV
+              echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG" >> $GITHUB_ENV
+              ;;
+            armv7-linux-androideabi)
+              CLANG="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+              echo "CC_armv7_linux_androideabi=$CLANG" >> $GITHUB_ENV
+              echo "AR_armv7_linux_androideabi=$TOOLCHAIN/llvm-ar" >> $GITHUB_ENV
+              echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$CLANG" >> $GITHUB_ENV
+              ;;
+          esac
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
