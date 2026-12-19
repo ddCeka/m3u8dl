@@ -35,10 +35,11 @@ impl StreamExtractor for MssExtractor {
     }
 
     async fn fetch_playlist(&self, spec: &mut StreamSpec) -> Result<Playlist> {
-        if let Some(existing) = &spec.playlist {
-            if !existing.is_live && !existing.media_parts.is_empty() {
-                return Ok(existing.clone());
-            }
+        if let Some(existing) = &spec.playlist
+            && !existing.is_live
+            && !existing.media_parts.is_empty()
+        {
+            return Ok(existing.clone());
         }
 
         let (xml, final_url) = self.http.get_text(&spec.url).await?;
@@ -146,18 +147,17 @@ pub fn parse_ism(
                         current_quality = Some(parse_quality_level_attrs(e, idx));
                     }
                     "Attribute" => {
-                        if let Some(ql) = current_quality.as_mut() {
-                            if let (Some(k), Some(v)) = (attr_str(e, "Name"), attr_str(e, "Value"))
-                            {
-                                ql.custom_attributes.insert(k, v);
-                            }
+                        if let Some(ql) = current_quality.as_mut()
+                            && let (Some(k), Some(v)) = (attr_str(e, "Name"), attr_str(e, "Value"))
+                        {
+                            ql.custom_attributes.insert(k, v);
                         }
                     }
                     "c" => {
-                        if let Some(si) = current_stream.as_mut() {
-                            if let Some(chunk) = parse_chunk_attrs(e) {
-                                si.chunks.push(chunk);
-                            }
+                        if let Some(si) = current_stream.as_mut()
+                            && let Some(chunk) = parse_chunk_attrs(e)
+                        {
+                            si.chunks.push(chunk);
                         }
                     }
                     _ => {}
@@ -173,18 +173,17 @@ pub fn parse_ism(
                         }
                     }
                     "Attribute" => {
-                        if let Some(ql) = current_quality.as_mut() {
-                            if let (Some(k), Some(v)) = (attr_str(e, "Name"), attr_str(e, "Value"))
-                            {
-                                ql.custom_attributes.insert(k, v);
-                            }
+                        if let Some(ql) = current_quality.as_mut()
+                            && let (Some(k), Some(v)) = (attr_str(e, "Name"), attr_str(e, "Value"))
+                        {
+                            ql.custom_attributes.insert(k, v);
                         }
                     }
                     "c" => {
-                        if let Some(si) = current_stream.as_mut() {
-                            if let Some(chunk) = parse_chunk_attrs(e) {
-                                si.chunks.push(chunk);
-                            }
+                        if let Some(si) = current_stream.as_mut()
+                            && let Some(chunk) = parse_chunk_attrs(e)
+                        {
+                            si.chunks.push(chunk);
                         }
                     }
                     _ => {}
@@ -591,10 +590,10 @@ fn split_annexb_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         };
 
         if sc_len > 0 {
-            if let Some(s) = start {
-                if s < i {
-                    nalus.push(data[s..i].to_vec());
-                }
+            if let Some(s) = start
+                && s < i
+            {
+                nalus.push(data[s..i].to_vec());
             }
             i += sc_len;
             start = Some(i);
@@ -602,10 +601,10 @@ fn split_annexb_sps_pps(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
             i += 1;
         }
     }
-    if let Some(s) = start {
-        if s < data.len() {
-            nalus.push(data[s..].to_vec());
-        }
+    if let Some(s) = start
+        && s < data.len()
+    {
+        nalus.push(data[s..].to_vec());
     }
 
     let sps = nalus
@@ -772,7 +771,9 @@ fn extract_playready_kid(b64_payload: &str) -> Option<String> {
         .ok()?;
 
     let utf16_units: Vec<u16> = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     let text = String::from_utf16_lossy(&utf16_units);

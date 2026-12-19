@@ -102,35 +102,35 @@ impl HlsExtractor {
                 }
             } else if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
                 pending_stream_attrs = Some(parse_tag_attributes(rest));
-            } else if !line.starts_with('#') {
-                if let Some(attrs) = pending_stream_attrs.take() {
-                    let resolved = combine_url(base_url, line)?;
-                    let bandwidth = attrs
-                        .get("AVERAGE-BANDWIDTH")
-                        .or_else(|| attrs.get("BANDWIDTH"))
-                        .and_then(|v| v.parse::<u64>().ok());
-                    let frame_rate = attrs.get("FRAME-RATE").and_then(|v| v.parse::<f64>().ok());
+            } else if !line.starts_with('#')
+                && let Some(attrs) = pending_stream_attrs.take()
+            {
+                let resolved = combine_url(base_url, line)?;
+                let bandwidth = attrs
+                    .get("AVERAGE-BANDWIDTH")
+                    .or_else(|| attrs.get("BANDWIDTH"))
+                    .and_then(|v| v.parse::<u64>().ok());
+                let frame_rate = attrs.get("FRAME-RATE").and_then(|v| v.parse::<f64>().ok());
 
-                    streams.push(StreamSpec {
-                        media_type: Some(MediaType::Video),
-                        group_id: None,
-                        language: None,
-                        name: None,
-                        default: None,
-                        autoselect: None,
-                        characteristics: None,
-                        bandwidth,
-                        codecs: attrs.get("CODECS").cloned(),
-                        resolution: attrs.get("RESOLUTION").cloned(),
-                        frame_rate,
-                        channels: None,
-                        extension: Some("ts".to_string()),
-                        url: resolved.clone(),
-                        original_url: resolved,
-                        playlist: None,
-                        period_id: None,
-                    });
-                }
+                streams.push(StreamSpec {
+                    media_type: Some(MediaType::Video),
+                    group_id: None,
+                    language: None,
+                    name: None,
+                    default: None,
+                    autoselect: None,
+                    characteristics: None,
+                    bandwidth,
+                    codecs: attrs.get("CODECS").cloned(),
+                    resolution: attrs.get("RESOLUTION").cloned(),
+                    frame_rate,
+                    channels: None,
+                    extension: Some("ts".to_string()),
+                    url: resolved.clone(),
+                    original_url: resolved,
+                    playlist: None,
+                    period_id: None,
+                });
             }
         }
 
@@ -349,10 +349,11 @@ impl StreamExtractor for HlsExtractor {
     }
 
     async fn fetch_playlist(&self, spec: &mut StreamSpec) -> Result<Playlist> {
-        if let Some(existing) = &spec.playlist {
-            if !existing.is_live && !existing.media_parts.is_empty() {
-                return Ok(existing.clone());
-            }
+        if let Some(existing) = &spec.playlist
+            && !existing.is_live
+            && !existing.media_parts.is_empty()
+        {
+            return Ok(existing.clone());
         }
 
         let (raw, final_url) = self.http.get_text(&spec.url).await?;

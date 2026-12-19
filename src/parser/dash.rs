@@ -33,10 +33,11 @@ impl StreamExtractor for DashExtractor {
     }
 
     async fn fetch_playlist(&self, spec: &mut StreamSpec) -> Result<Playlist> {
-        if let Some(existing) = &spec.playlist {
-            if !existing.is_live && !existing.media_parts.is_empty() {
-                return Ok(existing.clone());
-            }
+        if let Some(existing) = &spec.playlist
+            && !existing.is_live
+            && !existing.media_parts.is_empty()
+        {
+            return Ok(existing.clone());
         }
 
         let (xml, final_url) = self.http.get_text(&spec.url).await?;
@@ -306,16 +307,16 @@ pub fn parse_mpd(
                         active_template = Some(parse_segment_template_attrs(e));
                     }
                     "S" => {
-                        if let Some(tpl) = active_template.as_mut() {
-                            if let Some(d) = attr_u64(e, "d") {
-                                tpl.timeline.push(TimelineEntry {
-                                    start_time: attr_u64(e, "t"),
-                                    duration: d,
-                                    repeat: attr_str(e, "r")
-                                        .and_then(|v| v.parse::<i64>().ok())
-                                        .unwrap_or(0),
-                                });
-                            }
+                        if let Some(tpl) = active_template.as_mut()
+                            && let Some(d) = attr_u64(e, "d")
+                        {
+                            tpl.timeline.push(TimelineEntry {
+                                start_time: attr_u64(e, "t"),
+                                duration: d,
+                                repeat: attr_str(e, "r")
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .unwrap_or(0),
+                            });
                         }
                     }
                     "SegmentList" => {
@@ -375,8 +376,7 @@ pub fn parse_mpd(
                         };
                         if let (Some(period), Some(adap)) =
                             (current_period.as_ref(), current_adaptation.as_ref())
-                        {
-                            if let Some(spec) = build_stream_spec(
+                            && let Some(spec) = build_stream_spec(
                                 manifest_url,
                                 is_live,
                                 mpd_duration_secs,
@@ -386,9 +386,9 @@ pub fn parse_mpd(
                                 adap,
                                 &rep,
                                 options,
-                            )? {
-                                specs.push(spec);
-                            }
+                            )?
+                        {
+                            specs.push(spec);
                         }
                     }
                     "ContentProtection" => {
@@ -428,16 +428,16 @@ pub fn parse_mpd(
                         .segment_template = Some(tpl);
                     }
                     "S" => {
-                        if let Some(tpl) = active_template.as_mut() {
-                            if let Some(d) = attr_u64(e, "d") {
-                                tpl.timeline.push(TimelineEntry {
-                                    start_time: attr_u64(e, "t"),
-                                    duration: d,
-                                    repeat: attr_str(e, "r")
-                                        .and_then(|v| v.parse::<i64>().ok())
-                                        .unwrap_or(0),
-                                });
-                            }
+                        if let Some(tpl) = active_template.as_mut()
+                            && let Some(d) = attr_u64(e, "d")
+                        {
+                            tpl.timeline.push(TimelineEntry {
+                                start_time: attr_u64(e, "t"),
+                                duration: d,
+                                repeat: attr_str(e, "r")
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .unwrap_or(0),
+                            });
                         }
                     }
                     "Initialization" => {
@@ -544,20 +544,18 @@ pub fn parse_mpd(
                             current_period.as_ref(),
                             current_adaptation.as_ref(),
                             current_rep.take(),
-                        ) {
-                            if let Some(spec) = build_stream_spec(
-                                manifest_url,
-                                is_live,
-                                mpd_duration_secs,
-                                minimum_update_period_secs,
-                                &mpd_level,
-                                period,
-                                adap,
-                                &rep,
-                                options,
-                            )? {
-                                specs.push(spec);
-                            }
+                        ) && let Some(spec) = build_stream_spec(
+                            manifest_url,
+                            is_live,
+                            mpd_duration_secs,
+                            minimum_update_period_secs,
+                            &mpd_level,
+                            period,
+                            adap,
+                            &rep,
+                            options,
+                        )? {
+                            specs.push(spec);
                         }
                     }
                     "AdaptationSet" => {
@@ -779,23 +777,23 @@ fn build_stream_spec(
         }
     } else {
         // Single-file Representation using BaseURL and optional SegmentBase byte ranges.
-        if let Some(base) = merged_base {
-            if let Some(init_range) = base.initialization_range {
-                let init_url = match &base.initialization_url {
-                    Some(u) => combine_url(&resolved_base, u)?,
-                    None => resolved_base.clone(),
-                };
-                media_init = Some(MediaSegment {
-                    index: 0,
-                    duration: 0.0,
-                    url: init_url,
-                    title: None,
-                    byte_range: Some(init_range),
-                    encrypt_info: encrypt_info.clone(),
-                    is_discontinuity: false,
-                    downloaded_bytes: None,
-                });
-            }
+        if let Some(base) = merged_base
+            && let Some(init_range) = base.initialization_range
+        {
+            let init_url = match &base.initialization_url {
+                Some(u) => combine_url(&resolved_base, u)?,
+                None => resolved_base.clone(),
+            };
+            media_init = Some(MediaSegment {
+                index: 0,
+                duration: 0.0,
+                url: init_url,
+                title: None,
+                byte_range: Some(init_range),
+                encrypt_info: encrypt_info.clone(),
+                is_discontinuity: false,
+                downloaded_bytes: None,
+            });
         }
 
         segments.push(MediaSegment {
