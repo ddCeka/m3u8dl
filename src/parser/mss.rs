@@ -532,13 +532,14 @@ fn build_avc1_sample_entry(ql: &QualityLevel) -> Option<Vec<u8>> {
     let (sps, pps) = split_annexb_sps_pps(&raw)?;
 
     let profile_idc = *sps.get(1).unwrap_or(&0x64);
-    let mut avcc_payload = Vec::new();
-    avcc_payload.push(1);
-    avcc_payload.push(profile_idc);
-    avcc_payload.push(*sps.get(2).unwrap_or(&0x00));
-    avcc_payload.push(*sps.get(3).unwrap_or(&0x1F));
-    avcc_payload.push(0xFF);
-    avcc_payload.push(0xE1);
+    let mut avcc_payload = vec![
+        1,
+        profile_idc,
+        *sps.get(2).unwrap_or(&0x00),
+        *sps.get(3).unwrap_or(&0x1F),
+        0xFF,
+        0xE1,
+    ];
     avcc_payload.extend_from_slice(&(sps.len() as u16).to_be_bytes());
     avcc_payload.extend_from_slice(&sps);
     avcc_payload.push(1);

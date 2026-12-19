@@ -5,13 +5,10 @@ use reqwest::{Client, Proxy};
 use rustls::RootCertStore;
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Once;
 use std::time::Duration;
 use tokio::time::sleep;
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
 
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -124,15 +121,15 @@ impl HttpClient {
 }
 
 fn build_webpki_tls_config() -> rustls::ClientConfig {
-    INSTALL_CRYPTO_PROVIDER.call_once(|| {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    rustls::ClientConfig::builder()
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider().into();
+
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS protocol versions")
         .with_root_certificates(root_store)
         .with_no_client_auth()
 }
