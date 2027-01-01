@@ -57,7 +57,7 @@ hex = "0.4"
 # Cryptography (HLS AES-128/256 CBC & ECB decryption)
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
-ecb = { version = "0.1", features = ["alloc"] }
+ecb = { version = "0.2", features = ["alloc"] }
 
 indicatif = { version = "0.18", default-features = false }
 console = { version = "0.16", default-features = false }
