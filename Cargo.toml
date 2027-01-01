@@ -55,7 +55,7 @@ base64 = "0.23"
 hex = "0.4"
 
 # Cryptography (HLS AES-128/256 CBC & ECB decryption)
-aes = "0.8"
+aes = "0.9"
 cbc = { version = "0.1", features = ["alloc"] }
 ecb = { version = "0.1", features = ["alloc"] }
 
